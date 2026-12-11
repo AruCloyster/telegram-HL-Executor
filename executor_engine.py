@@ -1,0 +1,555 @@
+from __future__ import annotations
+
+from collections import deque
+from pathlib import Path
+import threading
+from typing import Any, Callable, Optional
+
+from config_store import load_tracked_state, save_tracked_state
+from hl_client import HyperliquidClient
+from models import ExecutorConfig, ParsedSignal, SignalLevel, TrackedTicket
+from signal_parser import parse_machine_signal
+from sizing import (
+    compute_effective_multiplier,
+    resolve_symbol_rule,
+    round_hl_price,
+    round_hl_size,
+    translate_level_to_hl_order,
+)
+
+
+class ExecutionEngine:
+    """Translates Clean-Format Telegram signals into Hyperliquid orders with full lifecycle tracking."""
+
+    def __init__(
+        self,
+        hl_client: HyperliquidClient,
+        log_fn: Callable[[str], None],
+        state_path: Optional[Path] = None,
+    ):
+        self._hl = hl_client
+        self._log = log_fn
+        self._state_path = state_path
+        self._lock = threading.Lock()
+        self._cfg = ExecutorConfig()
+        self._tracked: dict[int, TrackedTicket] = load_tracked_state(self._state_path)
+        self._seen_msg_keys: deque[str] = deque(maxlen=500)
+        self._signals_processed = 0
+        self._orders_executed = 0
+
+    def configure(self, cfg: ExecutorConfig) -> None:
+        with self._lock:
+            self._cfg = cfg
+        self._hl.configure(cfg)
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "tracked_tickets": len(self._tracked),
+                "signals_processed": self._signals_processed,
+                "orders_executed": self._orders_executed,
+                "tracked": [t.to_dict() for t in self._tracked.values()],
+            }
+
+    def clear_tracked(self) -> None:
+        with self._lock:
+            self._tracked.clear()
+            save_tracked_state(self._tracked, self._state_path)
+        self._log("Cleared local MT5 → HL ticket state.")
+
+    def process_raw_message(
+        self, text: str, message_key: Optional[str] = None
+    ) -> dict[str, Any]:
+        """Parse and execute a Telegram message. Safe to call from listener threads or UI simulator."""
+        with self._lock:
+            if message_key is not None:
+                if message_key in self._seen_msg_keys:
+                    return {"ok": True, "ignored": True, "reason": "Duplicate message ID"}
+                self._seen_msg_keys.append(message_key)
+
+            signal = parse_machine_signal(text)
+            if signal is None:
+                return {"ok": True, "ignored": True, "reason": "Not a clean machine-code signal"}
+
+            cfg = self._cfg
+            self._signals_processed += 1
+            return self._dispatch_signal(signal, cfg)
+
+    def _persist(self) -> None:
+        try:
+            save_tracked_state(self._tracked, self._state_path)
+        except Exception as exc:
+            self._log(f"Warning: failed to save order_state.json: {exc}")
+
+    def _tag(self, cfg: ExecutorConfig) -> str:
+        mode = "DRY-RUN" if cfg.dry_run else cfg.network.upper()
+        return f"[{mode}]"
+
+    def _dispatch_signal(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        ev = sig.event
+        if ev in ("LIMIT_NEW", "GRID_LIMIT_NEW"):
+            return self._handle_limit_new(sig, cfg)
+        if ev in ("OPEN", "GRID_OPEN"):
+            return self._handle_market_open(sig, cfg)
+        if ev in ("LIMIT_FILLED", "GRID_LIMIT_FILLED"):
+            return self._handle_limit_filled(sig, cfg)
+        if ev in ("LIMIT_MODIFY", "GRID_LIMIT_MODIFY"):
+            return self._handle_limit_modify(sig, cfg)
+        if ev in ("LIMIT_CANCEL", "GRID_LIMIT_CANCEL"):
+            return self._handle_limit_cancel(sig, cfg)
+        if ev in ("MODIFY", "GRID_MODIFY"):
+            return self._handle_position_modify(sig, cfg)
+        if ev == "PARTIAL_CLOSE":
+            return self._handle_partial_close(sig, cfg)
+        if ev == "SCALE_IN":
+            return self._handle_scale_in(sig, cfg)
+        if ev in ("CLOSE", "GRID_CLOSE"):
+            return self._handle_close(sig, cfg)
+        return {"ok": True, "ignored": True, "reason": f"Unhandled event {ev}"}
+
+    def _fetch_hl_equity_if_needed(self, sig: ParsedSignal, cfg: ExecutorConfig) -> Optional[float]:
+        if cfg.scale_by_equity and sig.signal_equity and sig.signal_equity > 0:
+            return self._hl.get_account_equity()
+        return None
+
+    def _handle_limit_new(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        rule = resolve_symbol_rule(sig.symbol, cfg)
+        if rule is None:
+            msg = f"Skipped {sig.event} {sig.symbol}: not mapped/whitelisted."
+            self._log(msg)
+            return {"ok": False, "error": msg}
+
+        sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
+        mid_px = self._hl.get_mid_price(rule.hl_coin)
+        hl_eq = self._fetch_hl_equity_if_needed(sig, cfg)
+
+        results: list[dict[str, Any]] = []
+        for level in sig.levels:
+            sized, err = translate_level_to_hl_order(
+                sig.symbol,
+                sig.is_buy,
+                True,
+                level,
+                cfg,
+                sz_dec,
+                mid_px,
+                hl_equity=hl_eq,
+                signal_equity=sig.signal_equity,
+            )
+            if sized is None:
+                self._log(f"{self._tag(cfg)} {err}")
+                results.append({"ticket": level.ticket, "ok": False, "error": err})
+                continue
+
+            res = self._hl.place_limit_with_tpsl(
+                coin=sized.hl_coin,
+                is_buy=sized.is_buy,
+                sz=sized.sz,
+                entry_px=sized.entry_px,
+                sl_px=sized.sl_px,
+                tp_px=sized.tp_px,
+                sz_decimals=sized.sz_decimals,
+                leverage=sized.leverage,
+            )
+            side = "BUY LIMIT" if sized.is_buy else "SELL LIMIT"
+            if res.get("ok"):
+                self._orders_executed += 1
+                self._tracked[sized.mt5_ticket] = TrackedTicket(
+                    mt5_ticket=sized.mt5_ticket,
+                    hl_coin=sized.hl_coin,
+                    is_buy=sized.is_buy,
+                    sz=sized.sz,
+                    entry_px=sized.entry_px,
+                    sl_px=sized.sl_px,
+                    tp_px=sized.tp_px,
+                    is_limit=True,
+                    entry_oid=res.get("entry_oid"),
+                    sl_oid=res.get("sl_oid"),
+                    tp_oid=res.get("tp_oid"),
+                    filled=False,
+                )
+                self._log(
+                    f"{self._tag(cfg)} {side} {sized.hl_coin} sz={sized.sz} "
+                    f"(${sized.notional_usd:,.2f}) @ {sized.entry_px} "
+                    f"SL={sized.sl_px or '-'} TP={sized.tp_px or '-'} "
+                    f"[MT5 #{sized.mt5_ticket} -> HL oid={res.get('entry_oid')}]"
+                )
+            else:
+                self._log(
+                    f"{self._tag(cfg)} FAILED {side} {sized.hl_coin} #{sized.mt5_ticket}: "
+                    f"{res.get('errors') or res}"
+                )
+            results.append(
+                {
+                    "ticket": sized.mt5_ticket,
+                    "coin": sized.hl_coin,
+                    "sz": sized.sz,
+                    "notional_usd": sized.notional_usd,
+                    "entry_px": sized.entry_px,
+                    "sl_px": sized.sl_px,
+                    "tp_px": sized.tp_px,
+                    **res,
+                }
+            )
+
+        self._persist()
+        return {"ok": any(r.get("ok") for r in results), "event": sig.event, "results": results}
+
+    def _handle_market_open(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        rule = resolve_symbol_rule(sig.symbol, cfg)
+        if rule is None:
+            msg = f"Skipped {sig.event} {sig.symbol}: not mapped/whitelisted."
+            self._log(msg)
+            return {"ok": False, "error": msg}
+
+        sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
+        mid_px = self._hl.get_mid_price(rule.hl_coin)
+        hl_eq = self._fetch_hl_equity_if_needed(sig, cfg)
+
+        results: list[dict[str, Any]] = []
+        for level in sig.levels:
+            sized, err = translate_level_to_hl_order(
+                sig.symbol,
+                sig.is_buy,
+                False,
+                level,
+                cfg,
+                sz_dec,
+                mid_px,
+                hl_equity=hl_eq,
+                signal_equity=sig.signal_equity,
+            )
+            if sized is None:
+                self._log(f"{self._tag(cfg)} {err}")
+                results.append({"ticket": level.ticket, "ok": False, "error": err})
+                continue
+
+            res = self._hl.place_market_with_tpsl(
+                coin=sized.hl_coin,
+                is_buy=sized.is_buy,
+                sz=sized.sz,
+                sl_px=sized.sl_px,
+                tp_px=sized.tp_px,
+                sz_decimals=sized.sz_decimals,
+                leverage=sized.leverage,
+            )
+            side = "BUY" if sized.is_buy else "SELL"
+            if res.get("ok"):
+                self._orders_executed += 1
+                self._tracked[sized.mt5_ticket] = TrackedTicket(
+                    mt5_ticket=sized.mt5_ticket,
+                    hl_coin=sized.hl_coin,
+                    is_buy=sized.is_buy,
+                    sz=sized.sz,
+                    entry_px=sized.entry_px,
+                    sl_px=sized.sl_px,
+                    tp_px=sized.tp_px,
+                    is_limit=False,
+                    entry_oid=res.get("entry_oid"),
+                    sl_oid=res.get("sl_oid"),
+                    tp_oid=res.get("tp_oid"),
+                    filled=True,
+                )
+                self._log(
+                    f"{self._tag(cfg)} MARKET {side} {sized.hl_coin} sz={sized.sz} "
+                    f"(${sized.notional_usd:,.2f}) SL={sized.sl_px or '-'} TP={sized.tp_px or '-'} "
+                    f"[MT5 #{sized.mt5_ticket}]"
+                )
+            else:
+                self._log(
+                    f"{self._tag(cfg)} FAILED MARKET {side} {sized.hl_coin} #{sized.mt5_ticket}: "
+                    f"{res.get('errors') or res}"
+                )
+            results.append(
+                {
+                    "ticket": sized.mt5_ticket,
+                    "coin": sized.hl_coin,
+                    "sz": sized.sz,
+                    "notional_usd": sized.notional_usd,
+                    "entry_px": sized.entry_px,
+                    "sl_px": sized.sl_px,
+                    "tp_px": sized.tp_px,
+                    **res,
+                }
+            )
+
+        self._persist()
+        return {"ok": any(r.get("ok") for r in results), "event": sig.event, "results": results}
+
+    def _handle_limit_filled(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        untracked_levels: list[SignalLevel] = []
+        marked = 0
+        for level in sig.levels:
+            tracked = self._tracked.get(level.ticket)
+            if tracked is not None:
+                tracked.filled = True
+                marked += 1
+                self._log(
+                    f"{self._tag(cfg)} Limit MT5 #{level.ticket} ({tracked.hl_coin}) marked FILLED "
+                    "(already placed on HL — no duplicate order sent)."
+                )
+            else:
+                untracked_levels.append(level)
+
+        if marked:
+            self._persist()
+
+        if untracked_levels and cfg.open_if_limit_missed:
+            sub_sig = ParsedSignal(
+                event="GRID_OPEN" if len(untracked_levels) > 1 else "OPEN",
+                symbol=sig.symbol,
+                action="BUY" if sig.is_buy else "SELL",
+                is_buy=sig.is_buy,
+                is_limit=False,
+                levels=tuple(untracked_levels),
+                signal_equity=sig.signal_equity,
+                signal_balance=sig.signal_balance,
+                currency=sig.currency,
+                raw_fields=sig.raw_fields,
+            )
+            return self._handle_market_open(sub_sig, cfg)
+
+        if untracked_levels:
+            self._log(
+                f"{self._tag(cfg)} Ignored {sig.event} for untracked ticket(s) "
+                f"{[l.ticket for l in untracked_levels]} (enable 'Open if limit missed' to market-enter)."
+            )
+        return {"ok": True, "event": sig.event, "marked_filled": marked}
+
+    def _handle_limit_modify(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        cancels: list[tuple[str, int]] = []
+        levels_to_replace: list[SignalLevel] = []
+
+        for level in sig.levels:
+            tracked = self._tracked.get(level.ticket)
+            if tracked is not None:
+                for oid in (tracked.entry_oid, tracked.sl_oid, tracked.tp_oid):
+                    if oid is not None:
+                        cancels.append((tracked.hl_coin, oid))
+                # Preserve original translated size if the modify signal omits LOTS
+                eff_lot = level.lots
+                if eff_lot is None:
+                    rule = resolve_symbol_rule(sig.symbol, cfg)
+                    if rule and rule.contract_size > 0 and cfg.size_multiplier > 0:
+                        eff_lot = tracked.sz / (rule.contract_size * cfg.size_multiplier)
+                levels_to_replace.append(
+                    SignalLevel(
+                        ticket=level.ticket,
+                        entry=level.entry,
+                        sl=level.sl,
+                        tp=level.tp,
+                        lots=eff_lot,
+                    )
+                )
+            else:
+                levels_to_replace.append(level)
+
+        if cancels:
+            self._hl.cancel_orders(cancels)
+            self._log(f"{self._tag(cfg)} Cancelled {len(cancels)} old HL order(s) for limit update.")
+
+        replace_sig = ParsedSignal(
+            event="GRID_LIMIT_NEW" if len(levels_to_replace) > 1 else "LIMIT_NEW",
+            symbol=sig.symbol,
+            action=sig.action,
+            is_buy=sig.is_buy,
+            is_limit=True,
+            levels=tuple(levels_to_replace),
+            signal_equity=sig.signal_equity,
+            signal_balance=sig.signal_balance,
+            currency=sig.currency,
+            raw_fields=sig.raw_fields,
+        )
+        return self._handle_limit_new(replace_sig, cfg)
+
+    def _handle_limit_cancel(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        cancels: list[tuple[str, int]] = []
+        removed: list[int] = []
+        for level in sig.levels:
+            tracked = self._tracked.pop(level.ticket, None)
+            if tracked is not None:
+                removed.append(level.ticket)
+                for oid in (tracked.entry_oid, tracked.sl_oid, tracked.tp_oid):
+                    if oid is not None:
+                        cancels.append((tracked.hl_coin, oid))
+
+        res = self._hl.cancel_orders(cancels)
+        if removed:
+            self._persist()
+            self._log(
+                f"{self._tag(cfg)} Cancelled {len(cancels)} HL order(s) for MT5 limit(s) {removed}."
+            )
+        else:
+            self._log(f"{self._tag(cfg)} {sig.event}: no tracked HL orders matched.")
+        return {"ok": bool(res.get("ok", True)), "event": sig.event, "cancelled": len(cancels)}
+
+    def _handle_position_modify(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        rule = resolve_symbol_rule(sig.symbol, cfg)
+        if rule is None:
+            return {"ok": False, "error": f"Symbol '{sig.symbol}' not mapped."}
+
+        sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
+        cancels: list[tuple[str, int]] = []
+        updated = 0
+
+        for level in sig.levels:
+            tracked = self._tracked.get(level.ticket)
+            if tracked is None:
+                continue
+            for oid in (tracked.sl_oid, tracked.tp_oid):
+                if oid is not None:
+                    cancels.append((tracked.hl_coin, oid))
+            tracked.sl_oid = None
+            tracked.tp_oid = None
+
+        if cancels:
+            self._hl.cancel_orders(cancels)
+
+        results: list[dict[str, Any]] = []
+        for level in sig.levels:
+            tracked = self._tracked.get(level.ticket)
+            pos_sz = tracked.sz if tracked is not None else self._hl.get_position_size(rule.hl_coin)
+            if pos_sz <= 0:
+                self._log(
+                    f"{self._tag(cfg)} Skipping {sig.event} #{level.ticket} ({rule.hl_coin}): "
+                    "no tracked or live HL position size."
+                )
+                continue
+
+            sl_px = round_hl_price(level.sl, sz_dec) if level.sl > 0 else 0.0
+            tp_px = round_hl_price(level.tp, sz_dec) if level.tp > 0 else 0.0
+            res = self._hl.place_tpsl_triggers(
+                coin=rule.hl_coin,
+                position_is_buy=sig.is_buy,
+                sz=pos_sz,
+                sl_px=sl_px,
+                tp_px=tp_px,
+                sz_decimals=sz_dec,
+            )
+            if res.get("ok"):
+                updated += 1
+                if tracked is not None:
+                    tracked.sl_px = sl_px
+                    tracked.tp_px = tp_px
+                    tracked.sl_oid = res.get("sl_oid")
+                    tracked.tp_oid = res.get("tp_oid")
+                self._log(
+                    f"{self._tag(cfg)} Updated TP/SL on {rule.hl_coin} sz={pos_sz}: "
+                    f"SL={sl_px or '-'} TP={tp_px or '-'} [MT5 #{level.ticket}]"
+                )
+            results.append({"ticket": level.ticket, **res})
+
+        if updated or cancels:
+            self._persist()
+        return {"ok": True, "event": sig.event, "updated": updated, "results": results}
+
+    def _handle_partial_close(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        rule = resolve_symbol_rule(sig.symbol, cfg)
+        if rule is None:
+            return {"ok": False, "error": f"Symbol '{sig.symbol}' not mapped."}
+
+        level = sig.levels[0]
+        sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
+        tracked = self._tracked.get(level.ticket)
+
+        close_sz = 0.0
+        if sig.lots_delta is not None and sig.lots_delta > 0:
+            hl_eq = self._fetch_hl_equity_if_needed(sig, cfg)
+            mult = compute_effective_multiplier(cfg, hl_eq, sig.signal_equity)
+            close_sz = round_hl_size(sig.lots_delta * rule.contract_size * mult, sz_dec)
+        elif sig.close_pct is not None and sig.close_pct > 0:
+            base_sz = tracked.sz if tracked is not None else self._hl.get_position_size(rule.hl_coin)
+            close_sz = round_hl_size(base_sz * (sig.close_pct / 100.0), sz_dec)
+
+        if close_sz <= 0:
+            msg = f"Partial close #{level.ticket} ({rule.hl_coin}): computed close size is 0."
+            self._log(f"{self._tag(cfg)} {msg}")
+            return {"ok": False, "error": msg}
+
+        res = self._hl.market_close(rule.hl_coin, sz=close_sz, sz_decimals=sz_dec)
+        if res.get("ok"):
+            self._orders_executed += 1
+            if tracked is not None:
+                tracked.sz = round_hl_size(max(0.0, tracked.sz - close_sz), sz_dec)
+                if tracked.sz <= 0:
+                    del self._tracked[level.ticket]
+                self._persist()
+            self._log(
+                f"{self._tag(cfg)} PARTIAL CLOSE {rule.hl_coin} closed_sz={close_sz} [MT5 #{level.ticket}]"
+            )
+        return {"ok": bool(res.get("ok")), "event": sig.event, "closed_sz": close_sz, **res}
+
+    def _handle_scale_in(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        rule = resolve_symbol_rule(sig.symbol, cfg)
+        if rule is None:
+            return {"ok": False, "error": f"Symbol '{sig.symbol}' not mapped."}
+
+        level = sig.levels[0]
+        sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
+        tracked = self._tracked.get(level.ticket)
+
+        add_lot = sig.lots_delta
+        if add_lot is None and sig.add_pct is not None and tracked is not None and cfg.size_multiplier > 0:
+            add_sz = round_hl_size(tracked.sz * (sig.add_pct / 100.0), sz_dec)
+            add_lot = add_sz / (rule.contract_size * cfg.size_multiplier)
+
+        sub_sig = ParsedSignal(
+            event="OPEN",
+            symbol=sig.symbol,
+            action=sig.action,
+            is_buy=sig.is_buy,
+            is_limit=False,
+            levels=(SignalLevel(level.ticket, level.entry, level.sl, level.tp, add_lot),),
+            signal_equity=sig.signal_equity,
+            signal_balance=sig.signal_balance,
+            currency=sig.currency,
+            raw_fields=sig.raw_fields,
+        )
+        return self._handle_market_open(sub_sig, cfg)
+
+    def _handle_close(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
+        rule = resolve_symbol_rule(sig.symbol, cfg)
+        if rule is None:
+            return {"ok": False, "error": f"Symbol '{sig.symbol}' not mapped."}
+
+        sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
+        cancels: list[tuple[str, int]] = []
+        total_tracked_sz = 0.0
+        matched_tickets: list[int] = []
+
+        for level in sig.levels:
+            tracked = self._tracked.pop(level.ticket, None)
+            if tracked is not None:
+                matched_tickets.append(level.ticket)
+                total_tracked_sz += tracked.sz
+                for oid in (tracked.entry_oid, tracked.sl_oid, tracked.tp_oid):
+                    if oid is not None:
+                        cancels.append((tracked.hl_coin, oid))
+
+        if cancels:
+            self._hl.cancel_orders(cancels)
+
+        # If no other open tracked tickets remain on this coin, close full remaining HL position (sz=None)
+        remaining_on_coin = any(t.hl_coin == rule.hl_coin for t in self._tracked.values())
+        close_sz: Optional[float] = (
+            round_hl_size(total_tracked_sz, sz_dec)
+            if (remaining_on_coin and total_tracked_sz > 0)
+            else None
+        )
+
+        res = self._hl.market_close(rule.hl_coin, sz=close_sz, sz_decimals=sz_dec)
+        if res.get("ok"):
+            self._orders_executed += 1
+            self._persist()
+            sz_desc = f"sz={close_sz}" if close_sz is not None else "FULL position"
+            self._log(
+                f"{self._tag(cfg)} CLOSE {rule.hl_coin} ({sz_desc}) "
+                f"[MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]"
+            )
+        return {
+            "ok": bool(res.get("ok")),
+            "event": sig.event,
+            "coin": rule.hl_coin,
+            "close_sz": close_sz,
+            **res,
+        }

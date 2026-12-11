@@ -1,0 +1,511 @@
+from __future__ import annotations
+
+import itertools
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from models import ExecutorConfig
+from sizing import collect_perp_dexs, extract_perp_dex, round_hl_price, round_hl_size
+
+MAINNET_API_URL = "https://api.hyperliquid.xyz"
+TESTNET_API_URL = "https://api.hyperliquid-testnet.xyz"
+
+FALLBACK_SZ_DECIMALS: dict[str, int] = {
+    "BTC": 5,
+    "ETH": 4,
+    "SOL": 2,
+    "xyz:GOLD": 3,
+    "xyz:SILVER": 2,
+    "XRP": 0,
+    "DOGE": 0,
+    "ARB": 1,
+    "AVAX": 2,
+    "LINK": 1,
+    "BNB": 3,
+}
+
+
+def extract_order_statuses(resp: Any) -> list[dict[str, Any]]:
+    """Extract normalized status dicts from a Hyperliquid order/bulk_orders response."""
+    if not isinstance(resp, dict):
+        return []
+    inner = resp.get("response", {})
+    if isinstance(inner, dict):
+        data = inner.get("data", {})
+        if isinstance(data, dict) and isinstance(data.get("statuses"), list):
+            return data["statuses"]
+    return []
+
+
+def extract_oid(status_entry: dict[str, Any]) -> Optional[int]:
+    for key in ("resting", "filled"):
+        sub = status_entry.get(key)
+        if isinstance(sub, dict) and sub.get("oid") is not None:
+            try:
+                return int(sub["oid"])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+class HyperliquidClient:
+    """Wrapper over hyperliquid-python-sdk with Dry-Run simulation, caching, and trigger builders."""
+
+    def __init__(self, log_fn: Callable[[str], None]):
+        self._log = log_fn
+        self._lock = threading.Lock()
+        self._cfg = ExecutorConfig()
+        self._info: Any = None
+        self._exchange: Any = None
+        self._wallet_address: str = ""
+        self._connected_key: tuple[str, str, str, bool, tuple[str, ...]] = ("", "", "", True, ("",))
+
+        self._meta_cache: dict[str, int] = {}  # coin -> szDecimals
+        self._meta_ts: float = 0.0
+        self._mids_cache: dict[str, float] = {}
+        self._mids_ts: float = 0.0
+        self._leverage_applied: set[tuple[str, int, bool]] = set()
+        self._dry_oid_counter = itertools.count(900_000_001)
+
+    def configure(self, cfg: ExecutorConfig) -> None:
+        with self._lock:
+            self._cfg = cfg
+            dexs = tuple(collect_perp_dexs(cfg))
+            key = (cfg.network, cfg.account_address, cfg.api_private_key, cfg.dry_run, dexs)
+            if key != self._connected_key:
+                self._info = None
+                self._exchange = None
+                self._meta_cache.clear()
+                self._mids_cache.clear()
+                self._leverage_applied.clear()
+                self._connected_key = key
+
+    def _base_url(self, cfg: ExecutorConfig) -> str:
+        return MAINNET_API_URL if cfg.network == "mainnet" else TESTNET_API_URL
+
+    def _ensure_info(self, cfg: ExecutorConfig) -> Any:
+        if self._info is not None:
+            return self._info
+        try:
+            from hyperliquid.info import Info  # type: ignore
+
+            dexs = collect_perp_dexs(cfg)
+            try:
+                self._info = Info(self._base_url(cfg), skip_ws=True, perp_dexs=dexs)
+            except TypeError:
+                self._info = Info(self._base_url(cfg), skip_ws=True)
+            return self._info
+        except Exception as exc:
+            self._log(f"Hyperliquid Info unavailable ({exc}); using fallback metadata.")
+            return None
+
+    def _ensure_exchange(self, cfg: ExecutorConfig) -> Any:
+        if cfg.dry_run:
+            return None
+        if self._exchange is not None:
+            return self._exchange
+        if not cfg.api_private_key:
+            raise RuntimeError("Hyperliquid API / Agent Wallet Private Key is required for live execution.")
+        try:
+            import eth_account  # type: ignore
+            from hyperliquid.exchange import Exchange  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "hyperliquid-python-sdk and eth-account are required. Run: pip install -r requirements.txt"
+            ) from exc
+
+        try:
+            wallet = eth_account.Account.from_key(cfg.api_private_key)
+        except Exception as exc:
+            raise RuntimeError(
+                "Invalid Hyperliquid API / Agent private key format (expected 64-character hex string)."
+            ) from exc
+        self._wallet_address = wallet.address
+        acct_addr = cfg.account_address or wallet.address
+        dexs = collect_perp_dexs(cfg)
+        try:
+            self._exchange = Exchange(
+                wallet,
+                self._base_url(cfg),
+                account_address=acct_addr,
+                perp_dexs=dexs,
+            )
+        except TypeError:
+            self._exchange = Exchange(
+                wallet,
+                self._base_url(cfg),
+                account_address=acct_addr,
+            )
+        return self._exchange
+
+    def get_effective_address(self, cfg: ExecutorConfig) -> str:
+        if cfg.account_address:
+            return cfg.account_address
+        if self._wallet_address:
+            return self._wallet_address
+        if cfg.api_private_key:
+            try:
+                import eth_account  # type: ignore
+
+                self._wallet_address = eth_account.Account.from_key(cfg.api_private_key).address
+                return self._wallet_address
+            except Exception:
+                return ""
+        return ""
+
+    def get_sz_decimals(self, coin: str) -> int:
+        now = time.monotonic()
+        if (now - self._meta_ts) > 300.0 or coin not in self._meta_cache:
+            info = self._ensure_info(self._cfg)
+            if info is not None:
+                dexs = list(collect_perp_dexs(self._cfg))
+                coin_dex = extract_perp_dex(coin)
+                if coin_dex and coin_dex not in dexs:
+                    dexs.append(coin_dex)
+                loaded: dict[str, int] = dict(self._meta_cache)
+                for dex in dexs:
+                    try:
+                        meta = info.meta(dex=dex) if dex else info.meta()
+                        universe = meta.get("universe", []) if isinstance(meta, dict) else []
+                        for asset in universe:
+                            if "name" in asset and "szDecimals" in asset:
+                                name = str(asset["name"])
+                                loaded[name] = int(asset["szDecimals"])
+                                if dex and ":" not in name:
+                                    loaded[f"{dex}:{name}"] = int(asset["szDecimals"])
+                    except Exception as exc:
+                        self._log(f"Warning: could not fetch HL meta(dex='{dex}') ({exc})")
+                self._meta_cache = loaded
+                self._meta_ts = now
+        if coin in self._meta_cache:
+            return self._meta_cache[coin]
+        return FALLBACK_SZ_DECIMALS.get(coin, FALLBACK_SZ_DECIMALS.get(coin.upper(), 3))
+
+    def get_mid_price(self, coin: str) -> Optional[float]:
+        now = time.monotonic()
+        if (now - self._mids_ts) > 5.0 or coin not in self._mids_cache:
+            info = self._ensure_info(self._cfg)
+            if info is not None:
+                dexs = list(collect_perp_dexs(self._cfg))
+                coin_dex = extract_perp_dex(coin)
+                if coin_dex and coin_dex not in dexs:
+                    dexs.append(coin_dex)
+                mids: dict[str, float] = dict(self._mids_cache)
+                for dex in dexs:
+                    try:
+                        raw_mids = info.all_mids(dex=dex) if dex else info.all_mids()
+                        if isinstance(raw_mids, dict):
+                            for k, v in raw_mids.items():
+                                mids[str(k)] = float(v)
+                    except Exception as exc:
+                        self._log(f"Warning: could not fetch HL all_mids(dex='{dex}') ({exc})")
+                self._mids_cache = mids
+                self._mids_ts = now
+        return self._mids_cache.get(coin)
+
+    def get_account_summary(self) -> dict[str, Any]:
+        cfg = self._cfg
+        addr = self.get_effective_address(cfg)
+        if not addr:
+            return {"equity": None, "positions": {}, "open_orders": 0}
+        info = self._ensure_info(cfg)
+        if info is None:
+            return {"equity": None, "positions": {}, "open_orders": 0}
+        try:
+            equity: Optional[float] = None
+            positions: dict[str, float] = {}
+            open_orders = 0
+            for dex in collect_perp_dexs(cfg):
+                try:
+                    state = info.user_state(addr, dex=dex) if dex else info.user_state(addr)
+                    margin = state.get("marginSummary", {}) if isinstance(state, dict) else {}
+                    if "accountValue" in margin:
+                        val = float(margin["accountValue"])
+                        equity = val if equity is None else (equity + val)
+                    for item in state.get("assetPositions", []):
+                        pos = item.get("position", {})
+                        c = pos.get("coin")
+                        szi = float(pos.get("szi", 0.0))
+                        if c and szi != 0.0:
+                            positions[str(c)] = szi
+                    oo = info.open_orders(addr, dex=dex) if dex else info.open_orders(addr)
+                    open_orders += len(oo or [])
+                except Exception:
+                    if not dex:
+                        raise
+            return {"equity": equity, "positions": positions, "open_orders": open_orders}
+        except Exception as exc:
+            self._log(f"Warning: could not read HL account state ({exc})")
+            return {"equity": None, "positions": {}, "open_orders": 0}
+
+    def get_account_equity(self) -> Optional[float]:
+        return self.get_account_summary().get("equity")
+
+    def get_position_size(self, coin: str) -> float:
+        positions = self.get_account_summary().get("positions", {})
+        return abs(float(positions.get(coin, 0.0)))
+
+    def test_connection(self, cfg: ExecutorConfig) -> dict[str, Any]:
+        self.configure(cfg)
+        info = self._ensure_info(cfg)
+        if info is None:
+            return {"ok": False, "error": "hyperliquid-python-sdk not installed or unreachable."}
+        try:
+            meta = info.meta()
+            universe = meta.get("universe", []) if isinstance(meta, dict) else []
+            summary = self.get_account_summary()
+            return {
+                "ok": True,
+                "network": cfg.network,
+                "assets_count": len(universe),
+                "equity": summary["equity"],
+                "open_positions": len(summary["positions"]),
+                "open_orders": summary["open_orders"],
+                "dry_run": cfg.dry_run,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def ensure_leverage(self, coin: str, leverage: int) -> None:
+        cfg = self._cfg
+        key = (coin, leverage, cfg.cross_margin)
+        if key in self._leverage_applied:
+            return
+        if cfg.dry_run:
+            self._leverage_applied.add(key)
+            return
+        exchange = self._ensure_exchange(cfg)
+        try:
+            exchange.update_leverage(leverage, coin, is_cross=cfg.cross_margin)
+            self._leverage_applied.add(key)
+        except Exception as exc:
+            self._log(f"Warning: update_leverage({coin}, {leverage}x) failed: {exc}")
+
+    def _build_trigger_order(
+        self,
+        coin: str,
+        closing_is_buy: bool,
+        sz: float,
+        trigger_px: float,
+        tpsl: str,  # "tp" | "sl"
+        sz_decimals: int,
+    ) -> dict[str, Any]:
+        slip = self._cfg.slippage_pct / 100.0
+        tpx = round_hl_price(trigger_px, sz_decimals)
+        # Worst-acceptable execution boundary for market trigger
+        raw_lpx = tpx * (1.0 + slip) if closing_is_buy else tpx * (1.0 - slip)
+        lpx = round_hl_price(raw_lpx, sz_decimals)
+        return {
+            "coin": coin,
+            "is_buy": closing_is_buy,
+            "sz": round_hl_size(sz, sz_decimals),
+            "limit_px": lpx,
+            "order_type": {
+                "trigger": {
+                    "isMarket": True,
+                    "triggerPx": tpx,
+                    "tpsl": tpsl,
+                }
+            },
+            "reduce_only": True,
+        }
+
+    def place_limit_with_tpsl(
+        self,
+        coin: str,
+        is_buy: bool,
+        sz: float,
+        entry_px: float,
+        sl_px: float,
+        tp_px: float,
+        sz_decimals: int,
+        leverage: int,
+    ) -> dict[str, Any]:
+        self.ensure_leverage(coin, leverage)
+        orders: list[dict[str, Any]] = [
+            {
+                "coin": coin,
+                "is_buy": is_buy,
+                "sz": round_hl_size(sz, sz_decimals),
+                "limit_px": round_hl_price(entry_px, sz_decimals),
+                "order_type": {"limit": {"tif": "Gtc"}},
+                "reduce_only": False,
+            }
+        ]
+        tp_idx: Optional[int] = None
+        sl_idx: Optional[int] = None
+        if tp_px > 0:
+            tp_idx = len(orders)
+            orders.append(
+                self._build_trigger_order(coin, not is_buy, sz, tp_px, "tp", sz_decimals)
+            )
+        if sl_px > 0:
+            sl_idx = len(orders)
+            orders.append(
+                self._build_trigger_order(coin, not is_buy, sz, sl_px, "sl", sz_decimals)
+            )
+
+        grouping = "normalTpsl" if len(orders) > 1 else "na"
+
+        if self._cfg.dry_run:
+            entry_oid = next(self._dry_oid_counter)
+            tp_oid = next(self._dry_oid_counter) if tp_idx is not None else None
+            sl_oid = next(self._dry_oid_counter) if sl_idx is not None else None
+            return {
+                "ok": True,
+                "dry_run": True,
+                "entry_oid": entry_oid,
+                "tp_oid": tp_oid,
+                "sl_oid": sl_oid,
+                "payload": {"grouping": grouping, "orders": orders},
+            }
+
+        exchange = self._ensure_exchange(self._cfg)
+        resp = exchange.bulk_orders(orders, grouping=grouping)
+        statuses = extract_order_statuses(resp)
+        errors = [s["error"] for s in statuses if isinstance(s, dict) and "error" in s]
+        entry_oid = extract_oid(statuses[0]) if len(statuses) > 0 else None
+        tp_oid = extract_oid(statuses[tp_idx]) if (tp_idx is not None and len(statuses) > tp_idx) else None
+        sl_oid = extract_oid(statuses[sl_idx]) if (sl_idx is not None and len(statuses) > sl_idx) else None
+        return {
+            "ok": not errors and resp.get("status") == "ok",
+            "dry_run": False,
+            "entry_oid": entry_oid,
+            "tp_oid": tp_oid,
+            "sl_oid": sl_oid,
+            "errors": errors,
+            "raw": resp,
+        }
+
+    def place_market_with_tpsl(
+        self,
+        coin: str,
+        is_buy: bool,
+        sz: float,
+        sl_px: float,
+        tp_px: float,
+        sz_decimals: int,
+        leverage: int,
+    ) -> dict[str, Any]:
+        self.ensure_leverage(coin, leverage)
+        slip = self._cfg.slippage_pct / 100.0
+        rounded_sz = round_hl_size(sz, sz_decimals)
+
+        if self._cfg.dry_run:
+            entry_oid = next(self._dry_oid_counter)
+            tp_oid = next(self._dry_oid_counter) if tp_px > 0 else None
+            sl_oid = next(self._dry_oid_counter) if sl_px > 0 else None
+            triggers = []
+            if tp_px > 0:
+                triggers.append(self._build_trigger_order(coin, not is_buy, rounded_sz, tp_px, "tp", sz_decimals))
+            if sl_px > 0:
+                triggers.append(self._build_trigger_order(coin, not is_buy, rounded_sz, sl_px, "sl", sz_decimals))
+            return {
+                "ok": True,
+                "dry_run": True,
+                "entry_oid": entry_oid,
+                "tp_oid": tp_oid,
+                "sl_oid": sl_oid,
+                "payload": {
+                    "market_open": {"coin": coin, "is_buy": is_buy, "sz": rounded_sz, "slippage": slip},
+                    "triggers": triggers,
+                },
+            }
+
+        exchange = self._ensure_exchange(self._cfg)
+        open_resp = exchange.market_open(coin, is_buy, rounded_sz, px=None, slippage=slip)
+        open_statuses = extract_order_statuses(open_resp)
+        errors = [s["error"] for s in open_statuses if isinstance(s, dict) and "error" in s]
+        entry_oid = extract_oid(open_statuses[0]) if open_statuses else None
+
+        if errors or open_resp.get("status") != "ok":
+            return {"ok": False, "dry_run": False, "errors": errors, "raw": open_resp}
+
+        tp_oid: Optional[int] = None
+        sl_oid: Optional[int] = None
+        if tp_px > 0 or sl_px > 0:
+            tp_res = self.place_tpsl_triggers(coin, is_buy, rounded_sz, sl_px, tp_px, sz_decimals)
+            tp_oid = tp_res.get("tp_oid")
+            sl_oid = tp_res.get("sl_oid")
+            errors.extend(tp_res.get("errors", []))
+
+        return {
+            "ok": not errors,
+            "dry_run": False,
+            "entry_oid": entry_oid,
+            "tp_oid": tp_oid,
+            "sl_oid": sl_oid,
+            "errors": errors,
+            "raw": open_resp,
+        }
+
+    def place_tpsl_triggers(
+        self,
+        coin: str,
+        position_is_buy: bool,
+        sz: float,
+        sl_px: float,
+        tp_px: float,
+        sz_decimals: int,
+    ) -> dict[str, Any]:
+        orders: list[dict[str, Any]] = []
+        tp_idx: Optional[int] = None
+        sl_idx: Optional[int] = None
+        if tp_px > 0:
+            tp_idx = len(orders)
+            orders.append(
+                self._build_trigger_order(coin, not position_is_buy, sz, tp_px, "tp", sz_decimals)
+            )
+        if sl_px > 0:
+            sl_idx = len(orders)
+            orders.append(
+                self._build_trigger_order(coin, not position_is_buy, sz, sl_px, "sl", sz_decimals)
+            )
+        if not orders:
+            return {"ok": True, "dry_run": self._cfg.dry_run, "tp_oid": None, "sl_oid": None}
+
+        if self._cfg.dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "tp_oid": next(self._dry_oid_counter) if tp_idx is not None else None,
+                "sl_oid": next(self._dry_oid_counter) if sl_idx is not None else None,
+                "payload": {"grouping": "positionTpsl", "orders": orders},
+            }
+
+        exchange = self._ensure_exchange(self._cfg)
+        resp = exchange.bulk_orders(orders, grouping="positionTpsl")
+        statuses = extract_order_statuses(resp)
+        errors = [s["error"] for s in statuses if isinstance(s, dict) and "error" in s]
+        tp_oid = extract_oid(statuses[tp_idx]) if (tp_idx is not None and len(statuses) > tp_idx) else None
+        sl_oid = extract_oid(statuses[sl_idx]) if (sl_idx is not None and len(statuses) > sl_idx) else None
+        return {"ok": not errors, "dry_run": False, "tp_oid": tp_oid, "sl_oid": sl_oid, "errors": errors}
+
+    def cancel_orders(self, cancels: list[tuple[str, int]]) -> dict[str, Any]:
+        valid = [(coin, int(oid)) for coin, oid in cancels if oid is not None]
+        if not valid:
+            return {"ok": True, "cancelled": 0}
+        if self._cfg.dry_run:
+            return {"ok": True, "dry_run": True, "cancelled": len(valid), "oids": valid}
+        exchange = self._ensure_exchange(self._cfg)
+        req = [{"coin": c, "oid": o} for c, o in valid]
+        resp = exchange.bulk_cancel(req)
+        return {"ok": resp.get("status") == "ok", "dry_run": False, "cancelled": len(valid), "raw": resp}
+
+    def market_close(self, coin: str, sz: Optional[float], sz_decimals: int) -> dict[str, Any]:
+        slip = self._cfg.slippage_pct / 100.0
+        close_sz = round_hl_size(sz, sz_decimals) if (sz is not None and sz > 0) else None
+        if self._cfg.dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "payload": {"market_close": {"coin": coin, "sz": close_sz, "slippage": slip}},
+            }
+        exchange = self._ensure_exchange(self._cfg)
+        resp = exchange.market_close(coin, sz=close_sz, slippage=slip)
+        if resp is None:
+            return {"ok": True, "dry_run": False, "note": "No open HL position to close"}
+        statuses = extract_order_statuses(resp)
+        errors = [s["error"] for s in statuses if isinstance(s, dict) and "error" in s]
+        return {"ok": not errors, "dry_run": False, "errors": errors, "raw": resp}

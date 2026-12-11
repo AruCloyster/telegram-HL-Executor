@@ -1,0 +1,4 @@
+hyperliquid-python-sdk>=0.20.0
+eth-account>=0.11.0
+telethon>=1.36.0
+requests>=2.31.0

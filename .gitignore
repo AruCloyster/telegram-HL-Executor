@@ -1,0 +1,17 @@
+# Secrets, Telegram sessions & runtime state (NEVER commit!)
+executor_config.json
+order_state.json
+*.session
+*.session-journal
+*.tmp
+*.log
+*.log.*
+.env
+
+# Python / Build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
