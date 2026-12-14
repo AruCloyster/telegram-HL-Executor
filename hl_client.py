@@ -26,19 +26,36 @@ FALLBACK_SZ_DECIMALS: dict[str, int] = {
 }
 
 
-def extract_order_statuses(resp: Any) -> list[dict[str, Any]]:
-    """Extract normalized status dicts from a Hyperliquid order/bulk_orders response."""
+def extract_order_statuses(resp: Any) -> list[Any]:
+    """Extract raw status entries (dicts or strings like 'waitingForFill') from HL order responses."""
     if not isinstance(resp, dict):
         return []
-    inner = resp.get("response", {})
+    inner = resp.get("response")
     if isinstance(inner, dict):
-        data = inner.get("data", {})
+        data = inner.get("data")
         if isinstance(data, dict) and isinstance(data.get("statuses"), list):
             return data["statuses"]
     return []
 
 
-def extract_oid(status_entry: dict[str, Any]) -> Optional[int]:
+def extract_order_errors(resp: Any, statuses: list[Any]) -> list[str]:
+    """Collect both per-order status errors and top-level Hyperliquid error strings."""
+    errors = [str(s["error"]) for s in statuses if isinstance(s, dict) and "error" in s]
+    if isinstance(resp, dict) and resp.get("status") != "ok":
+        top_err = resp.get("response")
+        if isinstance(top_err, str) and top_err:
+            errors.append(top_err)
+        elif not errors:
+            errors.append(f"Hyperliquid error response: {resp}")
+    elif not isinstance(resp, dict):
+        errors.append(f"Unexpected Hyperliquid response: {resp}")
+    return errors
+
+
+def extract_oid(status_entry: Any) -> Optional[int]:
+    """Extract numeric oid from a Hyperliquid status entry (safely ignores string statuses)."""
+    if not isinstance(status_entry, dict):
+        return None
     for key in ("resting", "filled"):
         sub = status_entry.get(key)
         if isinstance(sub, dict) and sub.get("oid") is not None:
@@ -246,6 +263,31 @@ class HyperliquidClient:
         positions = self.get_account_summary().get("positions", {})
         return abs(float(positions.get(coin, 0.0)))
 
+    def get_open_trigger_oids(self, coin: str) -> list[tuple[str, int]]:
+        """Fetch live reduce-only trigger order OIDs for a coin (e.g. activated normalTpsl children)."""
+        cfg = self._cfg
+        if cfg.dry_run:
+            return []
+        addr = self.get_effective_address(cfg)
+        info = self._ensure_info(cfg)
+        if not addr or info is None:
+            return []
+        dex = extract_perp_dex(coin)
+        try:
+            orders = info.frontend_open_orders(addr, dex=dex) if dex else info.frontend_open_orders(addr)
+        except Exception:
+            return []
+        out: list[tuple[str, int]] = []
+        for o in orders or []:
+            if not isinstance(o, dict):
+                continue
+            if o.get("coin") == coin and o.get("reduceOnly") and o.get("isTrigger") and o.get("oid") is not None:
+                try:
+                    out.append((coin, int(o["oid"])))
+                except (TypeError, ValueError):
+                    continue
+        return out
+
     def test_connection(self, cfg: ExecutorConfig) -> dict[str, Any]:
         self.configure(cfg)
         info = self._ensure_info(cfg)
@@ -364,12 +406,12 @@ class HyperliquidClient:
         exchange = self._ensure_exchange(self._cfg)
         resp = exchange.bulk_orders(orders, grouping=grouping)
         statuses = extract_order_statuses(resp)
-        errors = [s["error"] for s in statuses if isinstance(s, dict) and "error" in s]
+        errors = extract_order_errors(resp, statuses)
         entry_oid = extract_oid(statuses[0]) if len(statuses) > 0 else None
         tp_oid = extract_oid(statuses[tp_idx]) if (tp_idx is not None and len(statuses) > tp_idx) else None
         sl_oid = extract_oid(statuses[sl_idx]) if (sl_idx is not None and len(statuses) > sl_idx) else None
         return {
-            "ok": not errors and resp.get("status") == "ok",
+            "ok": not errors,
             "dry_run": False,
             "entry_oid": entry_oid,
             "tp_oid": tp_oid,
@@ -416,10 +458,10 @@ class HyperliquidClient:
         exchange = self._ensure_exchange(self._cfg)
         open_resp = exchange.market_open(coin, is_buy, rounded_sz, px=None, slippage=slip)
         open_statuses = extract_order_statuses(open_resp)
-        errors = [s["error"] for s in open_statuses if isinstance(s, dict) and "error" in s]
+        errors = extract_order_errors(open_resp, open_statuses)
         entry_oid = extract_oid(open_statuses[0]) if open_statuses else None
 
-        if errors or open_resp.get("status") != "ok":
+        if errors:
             return {"ok": False, "dry_run": False, "errors": errors, "raw": open_resp}
 
         tp_oid: Optional[int] = None
@@ -477,7 +519,7 @@ class HyperliquidClient:
         exchange = self._ensure_exchange(self._cfg)
         resp = exchange.bulk_orders(orders, grouping="positionTpsl")
         statuses = extract_order_statuses(resp)
-        errors = [s["error"] for s in statuses if isinstance(s, dict) and "error" in s]
+        errors = extract_order_errors(resp, statuses)
         tp_oid = extract_oid(statuses[tp_idx]) if (tp_idx is not None and len(statuses) > tp_idx) else None
         sl_oid = extract_oid(statuses[sl_idx]) if (sl_idx is not None and len(statuses) > sl_idx) else None
         return {"ok": not errors, "dry_run": False, "tp_oid": tp_oid, "sl_oid": sl_oid, "errors": errors}
@@ -491,7 +533,8 @@ class HyperliquidClient:
         exchange = self._ensure_exchange(self._cfg)
         req = [{"coin": c, "oid": o} for c, o in valid]
         resp = exchange.bulk_cancel(req)
-        return {"ok": resp.get("status") == "ok", "dry_run": False, "cancelled": len(valid), "raw": resp}
+        ok = isinstance(resp, dict) and resp.get("status") == "ok"
+        return {"ok": ok, "dry_run": False, "cancelled": len(valid), "raw": resp}
 
     def market_close(self, coin: str, sz: Optional[float], sz_decimals: int) -> dict[str, Any]:
         slip = self._cfg.slippage_pct / 100.0
@@ -507,5 +550,5 @@ class HyperliquidClient:
         if resp is None:
             return {"ok": True, "dry_run": False, "note": "No open HL position to close"}
         statuses = extract_order_statuses(resp)
-        errors = [s["error"] for s in statuses if isinstance(s, dict) and "error" in s]
+        errors = extract_order_errors(resp, statuses)
         return {"ok": not errors, "dry_run": False, "errors": errors, "raw": resp}

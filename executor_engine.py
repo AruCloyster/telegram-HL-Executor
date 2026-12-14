@@ -141,16 +141,21 @@ class ExecutionEngine:
                 results.append({"ticket": level.ticket, "ok": False, "error": err})
                 continue
 
-            res = self._hl.place_limit_with_tpsl(
-                coin=sized.hl_coin,
-                is_buy=sized.is_buy,
-                sz=sized.sz,
-                entry_px=sized.entry_px,
-                sl_px=sized.sl_px,
-                tp_px=sized.tp_px,
-                sz_decimals=sized.sz_decimals,
-                leverage=sized.leverage,
-            )
+            try:
+                res = self._hl.place_limit_with_tpsl(
+                    coin=sized.hl_coin,
+                    is_buy=sized.is_buy,
+                    sz=sized.sz,
+                    entry_px=sized.entry_px,
+                    sl_px=sized.sl_px,
+                    tp_px=sized.tp_px,
+                    sz_decimals=sized.sz_decimals,
+                    leverage=sized.leverage,
+                )
+            except Exception as exc:
+                self._log(f"{self._tag(cfg)} ERROR placing limit {sized.hl_coin} #{sized.mt5_ticket}: {exc}")
+                results.append({"ticket": sized.mt5_ticket, "ok": False, "error": str(exc)})
+                continue
             side = "BUY LIMIT" if sized.is_buy else "SELL LIMIT"
             if res.get("ok"):
                 self._orders_executed += 1
@@ -224,15 +229,20 @@ class ExecutionEngine:
                 results.append({"ticket": level.ticket, "ok": False, "error": err})
                 continue
 
-            res = self._hl.place_market_with_tpsl(
-                coin=sized.hl_coin,
-                is_buy=sized.is_buy,
-                sz=sized.sz,
-                sl_px=sized.sl_px,
-                tp_px=sized.tp_px,
-                sz_decimals=sized.sz_decimals,
-                leverage=sized.leverage,
-            )
+            try:
+                res = self._hl.place_market_with_tpsl(
+                    coin=sized.hl_coin,
+                    is_buy=sized.is_buy,
+                    sz=sized.sz,
+                    sl_px=sized.sl_px,
+                    tp_px=sized.tp_px,
+                    sz_decimals=sized.sz_decimals,
+                    leverage=sized.leverage,
+                )
+            except Exception as exc:
+                self._log(f"{self._tag(cfg)} ERROR placing market {sized.hl_coin} #{sized.mt5_ticket}: {exc}")
+                results.append({"ticket": sized.mt5_ticket, "ok": False, "error": str(exc)})
+                continue
             side = "BUY" if sized.is_buy else "SELL"
             if res.get("ok"):
                 self._orders_executed += 1
@@ -402,6 +412,10 @@ class ExecutionEngine:
             tracked.sl_oid = None
             tracked.tp_oid = None
 
+        if not cancels:
+            # Also clean up activated normalTpsl child triggers whose OIDs weren't known at placement time
+            cancels.extend(self._hl.get_open_trigger_oids(rule.hl_coin))
+
         if cancels:
             self._hl.cancel_orders(cancels)
 
@@ -526,11 +540,18 @@ class ExecutionEngine:
                     if oid is not None:
                         cancels.append((tracked.hl_coin, oid))
 
+        # If no other open tracked tickets remain on this coin, close full remaining HL position (sz=None)
+        remaining_on_coin = any(t.hl_coin == rule.hl_coin for t in self._tracked.values())
+        if not remaining_on_coin:
+            live_triggers = self._hl.get_open_trigger_oids(rule.hl_coin)
+            existing_set = set(cancels)
+            for item in live_triggers:
+                if item not in existing_set:
+                    cancels.append(item)
+
         if cancels:
             self._hl.cancel_orders(cancels)
 
-        # If no other open tracked tickets remain on this coin, close full remaining HL position (sz=None)
-        remaining_on_coin = any(t.hl_coin == rule.hl_coin for t in self._tracked.values())
         close_sz: Optional[float] = (
             round_hl_size(total_tracked_sz, sz_dec)
             if (remaining_on_coin and total_tracked_sz > 0)

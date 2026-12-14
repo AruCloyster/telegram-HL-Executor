@@ -17,7 +17,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from config_store import load_config, save_config  # noqa: E402
 from executor_engine import ExecutionEngine  # noqa: E402
-from hl_client import HyperliquidClient  # noqa: E402
+from hl_client import (  # noqa: E402
+    HyperliquidClient,
+    extract_oid,
+    extract_order_errors,
+    extract_order_statuses,
+)
 from models import ExecutorConfig, SignalLevel, SymbolRule, sanitize_session_name  # noqa: E402
 from signal_parser import parse_machine_signal  # noqa: E402
 from sizing import (  # noqa: E402
@@ -296,6 +301,77 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertTrue(close_res["ok"])
             self.assertIsNone(close_res["close_sz"])
             self.assertEqual(engine2.get_stats()["tracked_tickets"], 0)
+
+    def test_hyperliquid_waiting_for_fill_string_statuses_do_not_crash_grid(self):
+        # Regression test: real HL bulk_orders(..., grouping="normalTpsl") returns string statuses
+        # ("waitingForFill" / "waitingForTrigger") for TP/SL children.
+        self.assertIsNone(extract_oid("waitingForFill"))
+        self.assertIsNone(extract_oid("waitingForTrigger"))
+        self.assertEqual(extract_oid({"resting": {"oid": 424242}}), 424242)
+
+        err_resp = {"status": "err", "response": "Order must have minimum value of $10."}
+        self.assertEqual(
+            extract_order_errors(err_resp, extract_order_statuses(err_resp)),
+            ["Order must have minimum value of $10."],
+        )
+
+        class FakeLiveExchange:
+            def __init__(self):
+                self.next_oid = 1000
+                self.bulk_calls = 0
+
+            def update_leverage(self, leverage, coin, is_cross=True):
+                return {"status": "ok"}
+
+            def bulk_orders(self, orders, grouping="na"):
+                self.bulk_calls += 1
+                self.next_oid += 1
+                statuses = [{"resting": {"oid": self.next_oid}}]
+                for _ in orders[1:]:
+                    statuses.append("waitingForFill")
+                return {"status": "ok", "response": {"type": "order", "data": {"statuses": statuses}}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeLiveExchange()
+            cfg = ExecutorConfig(
+                network="mainnet",
+                dry_run=False,
+                api_private_key="0x" + "11" * 32,
+                size_multiplier=0.03,
+                max_notional_usd=1000.0,
+            )
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3735.0}
+            hl._mids_ts = 1e12
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+
+            grid_msg = "\n".join(
+                [
+                    "EVENT=GRID_LIMIT_NEW",
+                    "SYMBOL=XAUUSD",
+                    "ACTION=BUY_LIMIT",
+                    "COUNT=3",
+                    "ENTRIES=3729.9,3727.5,3725.0",
+                    "SL=3712.7",
+                    "SLS=3712.7,3712.7,3712.7",
+                    "TP_START=3744.6",
+                    "TP_END=3738.8",
+                    "TPS=3744.6,3741.7,3738.8",
+                    "LOTS_EACH=0.001,0.001,0.001",
+                    "TICKETS=901,902,903",
+                ]
+            )
+            res = engine.process_raw_message(grid_msg, message_key="tg:1:17")
+            self.assertTrue(res["ok"])
+            self.assertEqual(fake_ex.bulk_calls, 3)
+            self.assertEqual(engine.get_stats()["tracked_tickets"], 3)
+            self.assertEqual(engine.get_stats()["orders_executed"], 3)
 
 
 class TestWebUIAndConfig(unittest.TestCase):
