@@ -66,6 +66,18 @@ def extract_oid(status_entry: Any) -> Optional[int]:
     return None
 
 
+def extract_filled_sz(status_entry: Any) -> Optional[float]:
+    if not isinstance(status_entry, dict):
+        return None
+    filled = status_entry.get("filled")
+    if isinstance(filled, dict) and filled.get("totalSz") is not None:
+        try:
+            return float(filled["totalSz"])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 class HyperliquidClient:
     """Wrapper over hyperliquid-python-sdk with Dry-Run simulation, caching, and trigger builders."""
 
@@ -460,6 +472,8 @@ class HyperliquidClient:
         open_statuses = extract_order_statuses(open_resp)
         errors = extract_order_errors(open_resp, open_statuses)
         entry_oid = extract_oid(open_statuses[0]) if open_statuses else None
+        actual_sz = extract_filled_sz(open_statuses[0]) if open_statuses else None
+        filled_sz = actual_sz if (actual_sz is not None and actual_sz > 0) else rounded_sz
 
         if errors:
             return {"ok": False, "dry_run": False, "errors": errors, "raw": open_resp}
@@ -467,7 +481,7 @@ class HyperliquidClient:
         tp_oid: Optional[int] = None
         sl_oid: Optional[int] = None
         if tp_px > 0 or sl_px > 0:
-            tp_res = self.place_tpsl_triggers(coin, is_buy, rounded_sz, sl_px, tp_px, sz_decimals)
+            tp_res = self.place_tpsl_triggers(coin, is_buy, filled_sz, sl_px, tp_px, sz_decimals)
             tp_oid = tp_res.get("tp_oid")
             sl_oid = tp_res.get("sl_oid")
             errors.extend(tp_res.get("errors", []))
@@ -476,6 +490,7 @@ class HyperliquidClient:
             "ok": not errors,
             "dry_run": False,
             "entry_oid": entry_oid,
+            "filled_sz": filled_sz,
             "tp_oid": tp_oid,
             "sl_oid": sl_oid,
             "errors": errors,
@@ -513,11 +528,13 @@ class HyperliquidClient:
                 "dry_run": True,
                 "tp_oid": next(self._dry_oid_counter) if tp_idx is not None else None,
                 "sl_oid": next(self._dry_oid_counter) if sl_idx is not None else None,
-                "payload": {"grouping": "positionTpsl", "orders": orders},
+                "payload": {"grouping": "na", "orders": orders},
             }
 
         exchange = self._ensure_exchange(self._cfg)
-        resp = exchange.bulk_orders(orders, grouping="positionTpsl")
+        # Use grouping="na" (independent reduce-only triggers) so multi-ticket/grid TPs & SLs
+        # on the same Hyperliquid coin coexist instead of overwriting a single positionTpsl slot.
+        resp = exchange.bulk_orders(orders, grouping="na")
         statuses = extract_order_statuses(resp)
         errors = extract_order_errors(resp, statuses)
         tp_oid = extract_oid(statuses[tp_idx]) if (tp_idx is not None and len(statuses) > tp_idx) else None

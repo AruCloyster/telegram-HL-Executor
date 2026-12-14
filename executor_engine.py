@@ -246,11 +246,12 @@ class ExecutionEngine:
             side = "BUY" if sized.is_buy else "SELL"
             if res.get("ok"):
                 self._orders_executed += 1
+                actual_sz = float(res.get("filled_sz") or sized.sz)
                 self._tracked[sized.mt5_ticket] = TrackedTicket(
                     mt5_ticket=sized.mt5_ticket,
                     hl_coin=sized.hl_coin,
                     is_buy=sized.is_buy,
-                    sz=sized.sz,
+                    sz=actual_sz,
                     entry_px=sized.entry_px,
                     sl_px=sized.sl_px,
                     tp_px=sized.tp_px,
@@ -260,9 +261,15 @@ class ExecutionEngine:
                     tp_oid=res.get("tp_oid"),
                     filled=True,
                 )
+                partial_note = (
+                    f" (partial fill: {actual_sz} of {sized.sz})"
+                    if actual_sz != sized.sz
+                    else ""
+                )
                 self._log(
-                    f"{self._tag(cfg)} MARKET {side} {sized.hl_coin} sz={sized.sz} "
-                    f"(${sized.notional_usd:,.2f}) SL={sized.sl_px or '-'} TP={sized.tp_px or '-'} "
+                    f"{self._tag(cfg)} MARKET {side} {sized.hl_coin} sz={actual_sz} "
+                    f"(${round(actual_sz * sized.entry_px, 2):,.2f}){partial_note} "
+                    f"SL={sized.sl_px or '-'} TP={sized.tp_px or '-'} "
                     f"[MT5 #{sized.mt5_ticket}]"
                 )
             else:

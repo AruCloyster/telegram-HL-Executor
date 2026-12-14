@@ -373,6 +373,64 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertEqual(engine.get_stats()["tracked_tickets"], 3)
             self.assertEqual(engine.get_stats()["orders_executed"], 3)
 
+    def test_market_open_uses_non_overwriting_tpsl_grouping_and_tracks_partial_fill_sz(self):
+        class FakePartialMarketExchange:
+            def __init__(self):
+                self.tpsl_calls: list[tuple[str, list]] = []
+
+            def update_leverage(self, leverage, coin, is_cross=True):
+                return {"status": "ok"}
+
+            def market_open(self, coin, is_buy, sz, px=None, slippage=0.005):
+                # Simulate partial fill due to low remaining margin (0.0012 filled of 0.003)
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"filled": {"oid": 555, "totalSz": "0.0012", "avgPx": "3689.6"}}]},
+                    },
+                }
+
+            def bulk_orders(self, orders, grouping="na"):
+                self.tpsl_calls.append((grouping, orders))
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"resting": {"oid": 556}}, {"resting": {"oid": 557}}]},
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakePartialMarketExchange()
+            cfg = ExecutorConfig(
+                network="mainnet",
+                dry_run=False,
+                api_private_key="0x" + "22" * 32,
+                size_multiplier=0.03,
+                max_notional_usd=1000.0,
+            )
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3689.6}
+            hl._mids_ts = 1e12
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+
+            msg = "EVENT=OPEN\nSYMBOL=XAUUSD\nACTION=SELL\nENTRY=3689.6\nSL=3709.9\nTP=3673.5\nLOTS=0.001\nTICKET=888"
+            res = engine.process_raw_message(msg, message_key="tg:1:888")
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(fake_ex.tpsl_calls), 1)
+            grouping, orders = fake_ex.tpsl_calls[0]
+            self.assertEqual(grouping, "na")
+            self.assertEqual(orders[0]["sz"], 0.0012)
+            self.assertEqual(orders[1]["sz"], 0.0012)
+            self.assertEqual(engine.get_stats()["tracked"][0]["sz"], 0.0012)
+
 
 class TestWebUIAndConfig(unittest.TestCase):
     def test_config_roundtrip(self):
