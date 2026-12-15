@@ -419,9 +419,19 @@ class ExecutionEngine:
             tracked.sl_oid = None
             tracked.tp_oid = None
 
+        modifying_tickets = {lvl.ticket for lvl in sig.levels}
         if not cancels:
-            # Also clean up activated normalTpsl child triggers whose OIDs weren't known at placement time
-            cancels.extend(self._hl.get_open_trigger_oids(rule.hl_coin))
+            # Only clean up unowned live triggers (never cancel TP/SL owned by other tracked tickets)
+            other_owned_oids = {
+                oid
+                for tk, t in self._tracked.items()
+                if tk not in modifying_tickets and t.hl_coin == rule.hl_coin
+                for oid in (t.entry_oid, t.sl_oid, t.tp_oid)
+                if oid is not None
+            }
+            for coin_c, oid_c in self._hl.get_open_trigger_oids(rule.hl_coin):
+                if oid_c not in other_owned_oids:
+                    cancels.append((coin_c, oid_c))
 
         if cancels:
             self._hl.cancel_orders(cancels)
@@ -487,7 +497,12 @@ class ExecutionEngine:
             self._log(f"{self._tag(cfg)} {msg}")
             return {"ok": False, "error": msg}
 
-        res = self._hl.market_close(rule.hl_coin, sz=close_sz, sz_decimals=sz_dec)
+        res = self._hl.market_close(
+            rule.hl_coin, sz=close_sz, sz_decimals=sz_dec, expected_is_buy=sig.is_buy
+        )
+        if res.get("skipped"):
+            self._log(f"{self._tag(cfg)} {res.get('note')}")
+            return {"ok": True, "event": sig.event, "skipped": True, **res}
         if res.get("ok"):
             self._orders_executed += 1
             if tracked is not None:
@@ -537,42 +552,102 @@ class ExecutionEngine:
         cancels: list[tuple[str, int]] = []
         total_tracked_sz = 0.0
         matched_tickets: list[int] = []
+        popped_tracked: list[TrackedTicket] = []
 
         for level in sig.levels:
             tracked = self._tracked.pop(level.ticket, None)
             if tracked is not None:
+                popped_tracked.append(tracked)
                 matched_tickets.append(level.ticket)
                 total_tracked_sz += tracked.sz
                 for oid in (tracked.entry_oid, tracked.sl_oid, tracked.tp_oid):
                     if oid is not None:
                         cancels.append((tracked.hl_coin, oid))
 
-        # If no other open tracked tickets remain on this coin, close full remaining HL position (sz=None)
-        remaining_on_coin = any(t.hl_coin == rule.hl_coin for t in self._tracked.values())
-        if not remaining_on_coin:
+        # Only count remaining filled same-direction tracked tickets for reconciliation
+        remaining_same_dir_tickets = [
+            t
+            for t in self._tracked.values()
+            if t.hl_coin == rule.hl_coin and t.is_buy == sig.is_buy and t.filled
+        ]
+        expected_remaining_sz = round_hl_size(
+            sum(t.sz for t in remaining_same_dir_tickets), sz_dec
+        )
+        remaining_any_dir = any(t.hl_coin == rule.hl_coin for t in self._tracked.values())
+        if not remaining_any_dir:
             live_triggers = self._hl.get_open_trigger_oids(rule.hl_coin)
             existing_set = set(cancels)
             for item in live_triggers:
                 if item not in existing_set:
                     cancels.append(item)
 
-        if cancels:
-            self._hl.cancel_orders(cancels)
+        # Safety: close the position FIRST, and ONLY cancel SL/TP triggers if the close succeeded
+        # (or position is already flat) — never leave an open position naked with no stop-loss!
+        if not cfg.dry_run:
+            live_szi = self._hl.get_signed_position_size(rule.hl_coin)
+            live_same_dir_sz = live_szi if sig.is_buy else -live_szi
+            if live_same_dir_sz <= 0.0:
+                if cancels:
+                    self._hl.cancel_orders(cancels)
+                self._persist()
+                msg = (
+                    f"Skipped {'BUY' if sig.is_buy else 'SELL'} close on {rule.hl_coin}: "
+                    f"live HL position is already flat or opposite (szi={live_szi})."
+                )
+                self._log(f"{self._tag(cfg)} {msg}")
+                return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
 
-        close_sz: Optional[float] = (
-            round_hl_size(total_tracked_sz, sz_dec)
-            if (remaining_on_coin and total_tracked_sz > 0)
-            else None
+            if expected_remaining_sz <= 0.0:
+                close_sz: Optional[float] = None  # Close entire remaining HL position cleanly
+            else:
+                needed_sz = round_hl_size(max(0.0, live_same_dir_sz - expected_remaining_sz), sz_dec)
+                if needed_sz <= 0.0:
+                    if cancels:
+                        self._hl.cancel_orders(cancels)
+                    self._persist()
+                    msg = (
+                        f"Skipped CLOSE {rule.hl_coin} [MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]: "
+                        f"HL position already at {live_same_dir_sz} (<= expected remaining {expected_remaining_sz}, "
+                        "likely already closed by HL TP/SL)."
+                    )
+                    self._log(f"{self._tag(cfg)} {msg}")
+                    return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
+                close_sz = min(needed_sz, round_hl_size(total_tracked_sz, sz_dec)) if total_tracked_sz > 0 else needed_sz
+        else:
+            close_sz = (
+                round_hl_size(total_tracked_sz, sz_dec)
+                if (expected_remaining_sz > 0.0 and total_tracked_sz > 0)
+                else None
+            )
+
+        res = self._hl.market_close(
+            rule.hl_coin, sz=close_sz, sz_decimals=sz_dec, expected_is_buy=sig.is_buy
         )
-
-        res = self._hl.market_close(rule.hl_coin, sz=close_sz, sz_decimals=sz_dec)
+        if res.get("skipped"):
+            if cancels:
+                self._hl.cancel_orders(cancels)
+            self._persist()
+            self._log(f"{self._tag(cfg)} {res.get('note')}")
+            return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, **res}
         if res.get("ok"):
+            if cancels:
+                self._hl.cancel_orders(cancels)
             self._orders_executed += 1
             self._persist()
-            sz_desc = f"sz={close_sz}" if close_sz is not None else "FULL position"
+            actual_closed = res.get("closed_sz", close_sz)
+            sz_desc = f"sz={actual_closed}" if actual_closed is not None else "FULL position"
             self._log(
                 f"{self._tag(cfg)} CLOSE {rule.hl_coin} ({sz_desc}) "
                 f"[MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]"
+            )
+        else:
+            # Keep SL/TP triggers alive & restore tracked tickets if close failed!
+            for t in popped_tracked:
+                self._tracked[t.mt5_ticket] = t
+            self._log(
+                f"{self._tag(cfg)} FAILED CLOSE {rule.hl_coin} "
+                f"[MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]: "
+                f"{res.get('errors') or res} (SL/TP triggers kept active!)"
             )
         return {
             "ok": bool(res.get("ok")),

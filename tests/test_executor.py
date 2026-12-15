@@ -74,9 +74,9 @@ class MockHLClient(HyperliquidClient):
         self.calls.append(("cancel", {"cancels": list(cancels)}))
         return res
 
-    def market_close(self, coin, sz, sz_decimals):
-        res = super().market_close(coin, sz, sz_decimals)
-        self.calls.append(("close", {"coin": coin, "sz": sz}))
+    def market_close(self, coin, sz, sz_decimals, expected_is_buy=None):
+        res = super().market_close(coin, sz, sz_decimals, expected_is_buy=expected_is_buy)
+        self.calls.append(("close", {"coin": coin, "sz": sz, "expected_is_buy": expected_is_buy}))
         return res
 
 
@@ -430,6 +430,215 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertEqual(orders[0]["sz"], 0.0012)
             self.assertEqual(orders[1]["sz"], 0.0012)
             self.assertEqual(engine.get_stats()["tracked"][0]["sz"], 0.0012)
+
+    def test_stale_short_close_does_not_close_newly_flipped_long(self):
+        class FakeFlipExchange:
+            def __init__(self):
+                self.close_calls = 0
+
+            def market_close(self, coin, sz=None, slippage=0.005):
+                self.close_calls += 1
+                return {"status": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeFlipExchange()
+            cfg = ExecutorConfig(
+                network="mainnet",
+                dry_run=False,
+                api_private_key="0x" + "33" * 32,
+            )
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            # Live HL position is already LONG (+0.0104) after an EA flip
+            hl.get_signed_position_size = lambda coin: 0.0104  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+
+            stale_short_close = (
+                "EVENT=GRID_CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nCOUNT=2\n"
+                "ENTRY_START=3689.6\nENTRY_END=3689.6\nCLOSE=3710.0\nREASON=SL\nTICKETS=65986840,65986839"
+            )
+            res = engine.process_raw_message(stale_short_close, message_key="tg:1:999")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("skipped"))
+            self.assertEqual(fake_ex.close_calls, 0)
+
+    def test_close_skips_when_hl_tp_already_filled_to_prevent_double_close(self):
+        from models import TrackedTicket
+
+        class FakeReconcileExchange:
+            def __init__(self):
+                self.close_calls: list[dict] = []
+
+            def market_close(self, coin, sz=None, slippage=0.005):
+                self.close_calls.append({"coin": coin, "sz": sz})
+                return {"status": "ok", "response": {"type": "order", "data": {"statuses": []}}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeReconcileExchange()
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "44" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl.get_open_trigger_oids = lambda coin: []  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+            engine._tracked[1] = TrackedTicket(1, "xyz:GOLD", False, 0.003, 3663.8, filled=True)
+            engine._tracked[2] = TrackedTicket(2, "xyz:GOLD", False, 0.006, 3660.0, filled=True)
+
+            # HL TP already filled ticket #1 (0.003), so live HL SHORT is already -0.006
+            hl.get_signed_position_size = lambda coin: -0.006  # type: ignore[method-assign]
+            res1 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3663.8\nCLOSE=3661.8\nREASON=TP\nTICKET=1",
+                message_key="tg:1:201",
+            )
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1.get("skipped"))
+            self.assertEqual(len(fake_ex.close_calls), 0)
+
+            # Now ticket #2 closes manually while HL still holds -0.006 -> closes full remaining (0.006)
+            res2 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3660.0\nCLOSE=3650.0\nREASON=MANUAL\nTICKET=2",
+                message_key="tg:1:202",
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(len(fake_ex.close_calls), 1)
+            self.assertEqual(fake_ex.close_calls[0]["sz"], 0.006)
+
+    def test_failed_close_keeps_sl_triggers_alive_and_direct_ioc_close_works(self):
+        from models import TrackedTicket
+
+        class FakeDirectCloseExchange:
+            def __init__(self, fail_first: bool = True):
+                self.fail_first = fail_first
+                self.order_calls: list[dict] = []
+                self.cancel_calls: list[list] = []
+
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+                self.order_calls.append(
+                    {
+                        "coin": coin,
+                        "is_buy": is_buy,
+                        "sz": sz,
+                        "limit_px": limit_px,
+                        "order_type": order_type,
+                        "reduce_only": reduce_only,
+                    }
+                )
+                if self.fail_first:
+                    self.fail_first = False
+                    return {
+                        "status": "ok",
+                        "response": {
+                            "type": "order",
+                            "data": {"statuses": [{"error": "Order could not immediately match"}]},
+                        },
+                    }
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"filled": {"oid": 999, "totalSz": str(sz)}}]},
+                    },
+                }
+
+            def bulk_cancel(self, req):
+                self.cancel_calls.append(req)
+                return {"status": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeDirectCloseExchange(fail_first=True)
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "66" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3684.4}
+            hl._mids_ts = 1e12
+            hl.get_signed_position_size = lambda coin: -0.015  # type: ignore[method-assign]
+            hl.get_open_trigger_oids = lambda coin: []  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+            engine._tracked[50] = TrackedTicket(
+                50, "xyz:GOLD", False, 0.015, 3668.1, sl_oid=5001, tp_oid=5002, filled=True
+            )
+
+            # First close fails -> SL/TP triggers MUST NOT be cancelled and ticket stays tracked!
+            r1 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3668.1\nCLOSE=3684.4\nREASON=SL\nTICKET=50",
+                message_key="tg:1:501",
+            )
+            self.assertFalse(r1["ok"])
+            self.assertEqual(len(fake_ex.cancel_calls), 0)
+            self.assertEqual(engine.get_stats()["tracked_tickets"], 1)
+            self.assertTrue(fake_ex.order_calls[0]["is_buy"])  # buying to close SHORT
+            self.assertTrue(fake_ex.order_calls[0]["reduce_only"])
+            self.assertEqual(fake_ex.order_calls[0]["sz"], 0.015)
+
+            # Second close succeeds -> cancels SL/TP AFTER closing and clears tracker
+            r2 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3668.1\nCLOSE=3684.4\nREASON=SL\nTICKET=50",
+                message_key="tg:1:502",
+            )
+            self.assertTrue(r2["ok"])
+            self.assertEqual(len(fake_ex.cancel_calls), 1)
+            self.assertEqual(engine.get_stats()["tracked_tickets"], 0)
+
+    def test_modify_filled_limit_does_not_cancel_other_tickets_triggers(self):
+        from models import TrackedTicket
+
+        class FakeTriggerExchange:
+            def __init__(self):
+                self.cancelled: list[dict] = []
+
+            def bulk_cancel(self, req):
+                self.cancelled.extend(req)
+                return {"status": "ok"}
+
+            def bulk_orders(self, orders, grouping="na"):
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"resting": {"oid": 801}}, {"resting": {"oid": 802}}]},
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeTriggerExchange()
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "55" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            # 701 & 702 belong to ticket #10; 703 is unowned child trigger from filled limit #11
+            hl.get_open_trigger_oids = lambda coin: [("xyz:GOLD", 701), ("xyz:GOLD", 702), ("xyz:GOLD", 703)]  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+            engine._tracked[10] = TrackedTicket(
+                10, "xyz:GOLD", False, 0.006, 3660.0, sl_oid=701, tp_oid=702, filled=True
+            )
+            engine._tracked[11] = TrackedTicket(
+                11, "xyz:GOLD", False, 0.003, 3663.8, sl_oid=None, tp_oid=None, filled=True
+            )
+
+            res = engine.process_raw_message(
+                "EVENT=MODIFY\nSYMBOL=XAUUSD\nACTION=SELL\nENTRY=3663.8\nSL=3680.0\nTP=3655.0\nTICKET=11",
+                message_key="tg:1:301",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual([c["oid"] for c in fake_ex.cancelled], [703])
 
 
 class TestWebUIAndConfig(unittest.TestCase):

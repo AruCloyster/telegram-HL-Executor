@@ -257,7 +257,10 @@ class HyperliquidClient:
                         c = pos.get("coin")
                         szi = float(pos.get("szi", 0.0))
                         if c and szi != 0.0:
-                            positions[str(c)] = szi
+                            c_str = str(c)
+                            positions[c_str] = szi
+                            if dex and ":" not in c_str:
+                                positions[f"{dex}:{c_str}"] = szi
                     oo = info.open_orders(addr, dex=dex) if dex else info.open_orders(addr)
                     open_orders += len(oo or [])
                 except Exception:
@@ -274,6 +277,11 @@ class HyperliquidClient:
     def get_position_size(self, coin: str) -> float:
         positions = self.get_account_summary().get("positions", {})
         return abs(float(positions.get(coin, 0.0)))
+
+    def get_signed_position_size(self, coin: str) -> float:
+        """Return signed HL position size (>0 LONG, <0 SHORT, 0.0 flat)."""
+        positions = self.get_account_summary().get("positions", {})
+        return float(positions.get(coin, 0.0))
 
     def get_open_trigger_oids(self, coin: str) -> list[tuple[str, int]]:
         """Fetch live reduce-only trigger order OIDs for a coin (e.g. activated normalTpsl children)."""
@@ -553,19 +561,82 @@ class HyperliquidClient:
         ok = isinstance(resp, dict) and resp.get("status") == "ok"
         return {"ok": ok, "dry_run": False, "cancelled": len(valid), "raw": resp}
 
-    def market_close(self, coin: str, sz: Optional[float], sz_decimals: int) -> dict[str, Any]:
-        slip = self._cfg.slippage_pct / 100.0
+    def market_close(
+        self,
+        coin: str,
+        sz: Optional[float],
+        sz_decimals: int,
+        expected_is_buy: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        # Use at least 2% slippage buffer on market closes so fast SL spikes always fill IoC
+        slip = max(self._cfg.slippage_pct / 100.0, 0.02)
         close_sz = round_hl_size(sz, sz_decimals) if (sz is not None and sz > 0) else None
         if self._cfg.dry_run:
             return {
                 "ok": True,
                 "dry_run": True,
-                "payload": {"market_close": {"coin": coin, "sz": close_sz, "slippage": slip}},
+                "payload": {
+                    "market_close": {
+                        "coin": coin,
+                        "sz": close_sz,
+                        "slippage": slip,
+                        "expected_is_buy": expected_is_buy,
+                    }
+                },
             }
+
+        # Check live position direction & size first (prevents flip races and determines full size)
+        szi = self.get_signed_position_size(coin)
+        if expected_is_buy is not None:
+            if expected_is_buy and szi <= 0.0:
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "skipped": True,
+                    "note": f"Skipped BUY close on {coin}: live HL position is already flat or short (szi={szi}).",
+                }
+            if (not expected_is_buy) and szi >= 0.0:
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "skipped": True,
+                    "note": f"Skipped SELL close on {coin}: live HL position is already flat or long (szi={szi}).",
+                }
+
+        live_abs = round_hl_size(abs(szi), sz_decimals)
+        target_sz = min(close_sz, live_abs) if (close_sz is not None and live_abs > 0) else (close_sz or live_abs)
+        if target_sz <= 0.0:
+            return {
+                "ok": True,
+                "dry_run": False,
+                "skipped": True,
+                "note": f"No open HL position on {coin} to close (szi={szi}).",
+            }
+
         exchange = self._ensure_exchange(self._cfg)
-        resp = exchange.market_close(coin, sz=close_sz, slippage=slip)
+        # Prefer direct reduce_only IoC order so HIP-3 coin matching in SDK market_close never returns None
+        closing_is_buy = (not expected_is_buy) if expected_is_buy is not None else (szi < 0.0)
+        mid = self.get_mid_price(coin)
+        if mid is not None and mid > 0.0 and hasattr(exchange, "order"):
+            raw_px = mid * (1.0 + slip) if closing_is_buy else mid * (1.0 - slip)
+            limit_px = round_hl_price(raw_px, sz_decimals)
+            resp = exchange.order(
+                coin,
+                closing_is_buy,
+                target_sz,
+                limit_px,
+                order_type={"limit": {"tif": "Ioc"}},
+                reduce_only=True,
+            )
+        else:
+            resp = exchange.market_close(coin, sz=target_sz, slippage=slip)
+
         if resp is None:
-            return {"ok": True, "dry_run": False, "note": "No open HL position to close"}
+            return {
+                "ok": False,
+                "dry_run": False,
+                "errors": [f"Hyperliquid market_close returned None for {coin} (position lookup mismatch)."],
+            }
         statuses = extract_order_statuses(resp)
         errors = extract_order_errors(resp, statuses)
-        return {"ok": not errors, "dry_run": False, "errors": errors, "raw": resp}
+        return {"ok": not errors, "dry_run": False, "closed_sz": target_sz, "errors": errors, "raw": resp}
