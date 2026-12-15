@@ -362,8 +362,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <label><input id="dry_run" type="checkbox" checked> Dry-Run Mode (simulate without placing real orders)</label>
       </div>
 
-      <label for="account_address">Account / Vault Address</label>
-      <input id="account_address" class="span2" type="text" placeholder="0x... (your main HL wallet or vault address)">
+      <label for="account_address">Main Wallet / Sub-Account Address</label>
+      <input id="account_address" class="span2" type="text" placeholder="0x... (your MAIN HL wallet address from top-right of Hyperliquid — NOT the API wallet address)">
 
       <label for="api_private_key">API / Agent Private Key</label>
       <input id="api_private_key" type="password" autocomplete="off" placeholder="0x... (create a trade-only API Wallet in Hyperliquid Settings)">

@@ -593,6 +593,29 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertEqual(len(fake_ex.cancel_calls), 1)
             self.assertEqual(engine.get_stats()["tracked_tickets"], 0)
 
+    def test_agent_wallet_address_auto_resolves_to_master_account(self):
+        class FakeRoleInfo:
+            def post(self, path, payload):
+                if payload.get("type") == "userRole":
+                    return {
+                        "role": "agent",
+                        "data": {"user": "0x" + "ab" * 20},
+                    }
+                return {}
+
+        logs: list[str] = []
+        hl = HyperliquidClient(log_fn=logs.append)
+        cfg = ExecutorConfig(
+            network="mainnet",
+            dry_run=True,
+            account_address="0x" + "11" * 20,
+        )
+        hl.configure(cfg)
+        hl._info = FakeRoleInfo()
+        resolved = hl.get_effective_address(cfg)
+        self.assertEqual(resolved, "0x" + "ab" * 20)
+        self.assertTrue(any("auto-resolved to main" in m for m in logs))
+
     def test_modify_filled_limit_does_not_cancel_other_tickets_triggers(self):
         from models import TrackedTicket
 

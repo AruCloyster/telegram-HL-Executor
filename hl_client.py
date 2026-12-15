@@ -88,6 +88,8 @@ class HyperliquidClient:
         self._info: Any = None
         self._exchange: Any = None
         self._wallet_address: str = ""
+        self._resolved_account_address: str = ""
+        self._resolved_role_checked_for: tuple[str, str] = ("", "")
         self._connected_key: tuple[str, str, str, bool, tuple[str, ...]] = ("", "", "", True, ("",))
 
         self._meta_cache: dict[str, int] = {}  # coin -> szDecimals
@@ -105,6 +107,9 @@ class HyperliquidClient:
             if key != self._connected_key:
                 self._info = None
                 self._exchange = None
+                self._wallet_address = ""
+                self._resolved_account_address = ""
+                self._resolved_role_checked_for = ("", "")
                 self._meta_cache.clear()
                 self._mids_cache.clear()
                 self._leverage_applied.clear()
@@ -144,14 +149,9 @@ class HyperliquidClient:
                 "hyperliquid-python-sdk and eth-account are required. Run: pip install -r requirements.txt"
             ) from exc
 
-        try:
-            wallet = eth_account.Account.from_key(cfg.api_private_key)
-        except Exception as exc:
-            raise RuntimeError(
-                "Invalid Hyperliquid API / Agent private key format (expected 64-character hex string)."
-            ) from exc
+        wallet = self._load_wallet(cfg)
         self._wallet_address = wallet.address
-        acct_addr = cfg.account_address or wallet.address
+        acct_addr = self.get_effective_address(cfg) or wallet.address
         dexs = collect_perp_dexs(cfg)
         try:
             self._exchange = Exchange(
@@ -168,20 +168,61 @@ class HyperliquidClient:
             )
         return self._exchange
 
-    def get_effective_address(self, cfg: ExecutorConfig) -> str:
-        if cfg.account_address:
-            return cfg.account_address
-        if self._wallet_address:
-            return self._wallet_address
-        if cfg.api_private_key:
-            try:
-                import eth_account  # type: ignore
+    def _load_wallet(self, cfg: ExecutorConfig) -> Any:
+        import eth_account  # type: ignore
 
-                self._wallet_address = eth_account.Account.from_key(cfg.api_private_key).address
-                return self._wallet_address
-            except Exception:
-                return ""
-        return ""
+        try:
+            return eth_account.Account.from_key(cfg.api_private_key)
+        except Exception as exc:
+            raise RuntimeError(
+                "Invalid Hyperliquid API / Agent private key format (expected 64-character hex string)."
+            ) from exc
+
+    def _resolve_agent_to_master(self, cfg: ExecutorConfig, raw_addr: str) -> str:
+        """If raw_addr is an API/Agent wallet address, auto-resolve to its master HL account."""
+        cache_key = (cfg.network, raw_addr.lower())
+        if self._resolved_role_checked_for == cache_key and self._resolved_account_address:
+            return self._resolved_account_address
+
+        info = self._ensure_info(cfg)
+        if info is None or not hasattr(info, "post"):
+            return raw_addr
+        try:
+            role_resp = info.post("/info", {"type": "userRole", "user": raw_addr})
+            self._resolved_role_checked_for = cache_key
+            if isinstance(role_resp, dict) and role_resp.get("role") == "agent":
+                master = str((role_resp.get("data") or {}).get("user") or "").strip()
+                if master.startswith("0x") and len(master) == 42:
+                    self._resolved_account_address = master
+                    self._log(
+                        f"Detected API/Agent wallet in Account Address — auto-resolved to main "
+                        f"Hyperliquid account {master[:6]}...{master[-4:]}."
+                    )
+                    return master
+                self._log(
+                    "WARNING: Account Address is an API/Agent wallet (not your main Hyperliquid "
+                    "wallet)! Paste your MAIN wallet address from top-right of app.hyperliquid.xyz "
+                    "into 'Main Wallet / Sub-Account Address' so balances and closes work."
+                )
+            self._resolved_account_address = raw_addr
+        except Exception:
+            return raw_addr
+        return self._resolved_account_address
+
+    def get_effective_address(self, cfg: ExecutorConfig) -> str:
+        raw_addr = cfg.account_address
+        if not raw_addr:
+            if self._wallet_address:
+                raw_addr = self._wallet_address
+            elif cfg.api_private_key:
+                try:
+                    self._wallet_address = self._load_wallet(cfg).address
+                    raw_addr = self._wallet_address
+                except Exception:
+                    return ""
+        if not raw_addr:
+            return ""
+        return self._resolve_agent_to_master(cfg, raw_addr)
 
     def get_sz_decimals(self, coin: str) -> int:
         now = time.monotonic()
@@ -263,9 +304,10 @@ class HyperliquidClient:
                                 positions[f"{dex}:{c_str}"] = szi
                     oo = info.open_orders(addr, dex=dex) if dex else info.open_orders(addr)
                     open_orders += len(oo or [])
-                except Exception:
+                except Exception as dex_exc:
                     if not dex:
                         raise
+                    self._log(f"Warning: could not read HL state for dex='{dex}': {dex_exc}")
             return {"equity": equity, "positions": positions, "open_orders": open_orders}
         except Exception as exc:
             self._log(f"Warning: could not read HL account state ({exc})")
