@@ -392,8 +392,8 @@ class HyperliquidClient:
         positions = summary.get("positions", {})
         return float(positions.get(coin, 0.0))
 
-    def get_open_trigger_oids(self, coin: str) -> list[tuple[str, int]]:
-        """Fetch live reduce-only trigger order OIDs for a coin (e.g. activated normalTpsl children)."""
+    def get_open_triggers(self, coin: str) -> list[dict[str, Any]]:
+        """Fetch live reduce-only trigger orders (oid, trigger_px, sz, is_buy) for a coin."""
         cfg = self._cfg
         if cfg.dry_run:
             return []
@@ -406,16 +406,28 @@ class HyperliquidClient:
             orders = info.frontend_open_orders(addr, dex=dex) if dex else info.frontend_open_orders(addr)
         except Exception:
             return []
-        out: list[tuple[str, int]] = []
+        out: list[dict[str, Any]] = []
         for o in orders or []:
             if not isinstance(o, dict):
                 continue
             if o.get("coin") == coin and o.get("reduceOnly") and o.get("isTrigger") and o.get("oid") is not None:
                 try:
-                    out.append((coin, int(o["oid"])))
+                    out.append(
+                        {
+                            "coin": coin,
+                            "oid": int(o["oid"]),
+                            "trigger_px": float(o.get("triggerPx") or 0.0),
+                            "sz": float(o.get("sz") or o.get("origSz") or 0.0),
+                            "is_buy": str(o.get("side", "")).upper() == "B",
+                        }
+                    )
                 except (TypeError, ValueError):
                     continue
         return out
+
+    def get_open_trigger_oids(self, coin: str) -> list[tuple[str, int]]:
+        """Fetch live reduce-only trigger order OIDs for a coin (e.g. activated normalTpsl children)."""
+        return [(t["coin"], t["oid"]) for t in self.get_open_triggers(coin)]
 
     def test_connection(self, cfg: ExecutorConfig) -> dict[str, Any]:
         self.configure(cfg)
@@ -661,14 +673,27 @@ class HyperliquidClient:
     def cancel_orders(self, cancels: list[tuple[str, int]]) -> dict[str, Any]:
         valid = [(coin, int(oid)) for coin, oid in cancels if oid is not None]
         if not valid:
-            return {"ok": True, "cancelled": 0}
+            return {"ok": True, "cancelled": 0, "failed_oids": []}
         if self._cfg.dry_run:
-            return {"ok": True, "dry_run": True, "cancelled": len(valid), "oids": valid}
+            return {"ok": True, "dry_run": True, "cancelled": len(valid), "oids": valid, "failed_oids": []}
         exchange = self._ensure_exchange(self._cfg)
         req = [{"coin": c, "oid": o} for c, o in valid]
         resp = exchange.bulk_cancel(req)
         ok = isinstance(resp, dict) and resp.get("status") == "ok"
-        return {"ok": ok, "dry_run": False, "cancelled": len(valid), "raw": resp}
+        statuses = extract_order_statuses(resp)
+        failed_oids: list[int] = []
+        for idx, (_, oid) in enumerate(valid):
+            if idx < len(statuses) and isinstance(statuses[idx], dict) and "error" in statuses[idx]:
+                failed_oids.append(oid)
+        if not ok and not failed_oids:
+            failed_oids = [oid for _, oid in valid]
+        return {
+            "ok": ok and not failed_oids,
+            "dry_run": False,
+            "cancelled": len(valid) - len(failed_oids),
+            "failed_oids": failed_oids,
+            "raw": resp,
+        }
 
     def market_close(
         self,

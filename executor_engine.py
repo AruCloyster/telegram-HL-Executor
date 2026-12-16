@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Optional
 
 from config_store import load_tracked_state, save_tracked_state
@@ -36,6 +37,8 @@ class ExecutionEngine:
         self._seen_msg_keys: deque[str] = deque(maxlen=500)
         self._signals_processed = 0
         self._orders_executed = 0
+        # Brief settle window on live TP/SL closes so a simultaneous HL trigger fill registers first
+        self._close_settle_delay_s: float = 1.5
 
     def configure(self, cfg: ExecutorConfig) -> None:
         with self._lock:
@@ -379,26 +382,143 @@ class ExecutionEngine:
         )
         return self._handle_limit_new(replace_sig, cfg)
 
+    def _match_child_triggers(
+        self, coin: str, tickets: list[TrackedTicket]
+    ) -> list[tuple[str, int]]:
+        """Find live unowned trigger OIDs on HL matching closed/cancelled normalTpsl limit tickets."""
+        if not hasattr(self._hl, "get_open_triggers"):
+            return []
+        need_lookup = [
+            t
+            for t in tickets
+            if (t.sl_px > 0 and t.sl_oid is None) or (t.tp_px > 0 and t.tp_oid is None)
+        ]
+        if not need_lookup:
+            return []
+        other_owned_oids = {
+            oid
+            for t in self._tracked.values()
+            if t.hl_coin == coin
+            for oid in (t.entry_oid, t.sl_oid, t.tp_oid)
+            if oid is not None
+        }
+        live = self._hl.get_open_triggers(coin)
+        matched: list[tuple[str, int]] = []
+        used_oids: set[int] = set()
+        for ticket in need_lookup:
+            closing_is_buy = not ticket.is_buy
+            sz_tol = max(1e-6, ticket.sz * 0.05)
+            targets = [p for p in (ticket.sl_px, ticket.tp_px) if p > 0]
+            for trig in live:
+                oid = trig["oid"]
+                if oid in other_owned_oids or oid in used_oids:
+                    continue
+                if trig.get("is_buy") != closing_is_buy:
+                    continue
+                if abs(float(trig.get("sz", 0.0)) - ticket.sz) > sz_tol:
+                    continue
+                tpx = float(trig.get("trigger_px", 0.0))
+                if any(abs(tpx - target) <= max(0.2, target * 0.001) for target in targets):
+                    matched.append((coin, oid))
+                    used_oids.add(oid)
+        return matched
+
     def _handle_limit_cancel(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
         cancels: list[tuple[str, int]] = []
         removed: list[int] = []
+        popped_limits: list[TrackedTicket] = []
         for level in sig.levels:
             tracked = self._tracked.pop(level.ticket, None)
             if tracked is not None:
                 removed.append(level.ticket)
+                popped_limits.append(tracked)
                 for oid in (tracked.entry_oid, tracked.sl_oid, tracked.tp_oid):
                     if oid is not None:
                         cancels.append((tracked.hl_coin, oid))
 
         res = self._hl.cancel_orders(cancels)
+        ghost_closed = 0
+        failed_oids = set(res.get("failed_oids") or [])
+
+        # Ghost-fill protection: if MT5 cancelled a limit order whose HL entry_oid could NOT be
+        # cancelled (already filled on HL due to price/spread difference!), detect and close any
+        # unwanted excess position on HL + clean up its activated child TP/SL triggers.
+        if not cfg.dry_run and failed_oids:
+            maybe_filled = [t for t in popped_limits if t.entry_oid in failed_oids]
+            grouped: dict[tuple[str, bool], list[TrackedTicket]] = {}
+            for t in maybe_filled:
+                grouped.setdefault((t.hl_coin, t.is_buy), []).append(t)
+
+            for (coin, is_buy), group in grouped.items():
+                sz_dec = self._hl.get_sz_decimals(coin)
+                live_szi = self._hl.get_signed_position_size(coin)
+                if live_szi is None:
+                    for t in group:
+                        t.filled = True
+                        self._tracked[t.mt5_ticket] = t
+                    self._log(
+                        f"{self._tag(cfg)} WARNING: HL cancel failed for MT5 limit(s) "
+                        f"{[t.mt5_ticket for t in group]} ({coin}) and live position state was "
+                        "unavailable — kept tracked in case HL filled it."
+                    )
+                    continue
+
+                live_same_dir_sz = live_szi if is_buy else -live_szi
+                expected_remaining_filled = round_hl_size(
+                    sum(
+                        t.sz
+                        for t in self._tracked.values()
+                        if t.hl_coin == coin and t.is_buy == is_buy and t.filled
+                    ),
+                    sz_dec,
+                )
+                excess_sz = round_hl_size(max(0.0, live_same_dir_sz - expected_remaining_filled), sz_dec)
+                group_sz = round_hl_size(sum(t.sz for t in group), sz_dec)
+                close_sz = min(excess_sz, group_sz)
+                if close_sz > 0.0:
+                    close_res = self._hl.market_close(
+                        coin, sz=close_sz, sz_decimals=sz_dec, expected_is_buy=is_buy
+                    )
+                    if close_res.get("ok"):
+                        ghost_closed += 1
+                        self._orders_executed += 1
+                        remaining_any = any(t.hl_coin == coin for t in self._tracked.values())
+                        child_cancels = (
+                            self._hl.get_open_trigger_oids(coin)
+                            if not remaining_any
+                            else self._match_child_triggers(coin, group)
+                        )
+                        if child_cancels:
+                            self._hl.cancel_orders(child_cancels)
+                        self._log(
+                            f"{self._tag(cfg)} MT5 cancelled limit(s) {[t.mt5_ticket for t in group]}, "
+                            f"but HL had already filled {close_sz} {coin} — auto-closed orphan position "
+                            f"and cancelled {len(child_cancels)} child trigger(s)."
+                        )
+                    else:
+                        for t in group:
+                            t.filled = True
+                            self._tracked[t.mt5_ticket] = t
+                        self._log(
+                            f"{self._tag(cfg)} FAILED to auto-close ghost-filled limit(s) "
+                            f"{[t.mt5_ticket for t in group]} ({coin} sz={close_sz}): "
+                            f"{close_res.get('errors') or close_res} (SL/TP triggers kept active!)"
+                        )
+
         if removed:
             self._persist()
-            self._log(
-                f"{self._tag(cfg)} Cancelled {len(cancels)} HL order(s) for MT5 limit(s) {removed}."
-            )
+            if not ghost_closed:
+                self._log(
+                    f"{self._tag(cfg)} Cancelled {len(cancels)} HL order(s) for MT5 limit(s) {removed}."
+                )
         else:
             self._log(f"{self._tag(cfg)} {sig.event}: no tracked HL orders matched.")
-        return {"ok": bool(res.get("ok", True)), "event": sig.event, "cancelled": len(cancels)}
+        return {
+            "ok": bool(res.get("ok", True)) or ghost_closed > 0,
+            "event": sig.event,
+            "cancelled": len(cancels),
+            "ghost_closed": ghost_closed,
+        }
 
     def _handle_position_modify(self, sig: ParsedSignal, cfg: ExecutorConfig) -> dict[str, Any]:
         rule = resolve_symbol_rule(sig.symbol, cfg)
@@ -580,10 +700,28 @@ class ExecutionEngine:
             for item in live_triggers:
                 if item not in existing_set:
                     cancels.append(item)
+        elif popped_tracked:
+            # Also locate & clean up activated normalTpsl child triggers for closed filled limits
+            # so they don't stay orphaned and reduce other still-open tickets early.
+            child_triggers = self._match_child_triggers(rule.hl_coin, popped_tracked)
+            existing_set = set(cancels)
+            for item in child_triggers:
+                if item not in existing_set:
+                    cancels.append(item)
 
         # Safety: close the position FIRST, and ONLY cancel SL/TP triggers if the close succeeded
         # (or position is confirmed flat) — never leave an open position naked with no stop-loss!
         if not cfg.dry_run:
+            # If MT5 closed via TP/SL and HL also had a resting TP/SL on that ticket, wait briefly
+            # so a simultaneous HL trigger fill settles in clearinghouseState before checking size.
+            reason = str(sig.raw_fields.get("REASON", "")).strip().upper()
+            has_matching_hl_trigger = any(
+                (reason == "TP" and t.tp_px > 0) or (reason == "SL" and t.sl_px > 0)
+                for t in popped_tracked
+            )
+            if self._close_settle_delay_s > 0.0 and has_matching_hl_trigger:
+                time.sleep(self._close_settle_delay_s)
+
             live_szi = self._hl.get_signed_position_size(rule.hl_coin)
             if live_szi is None:
                 self._log(

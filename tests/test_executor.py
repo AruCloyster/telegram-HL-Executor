@@ -706,6 +706,146 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertEqual(fake_ex.order_calls[0]["sz"], 0.012)
             self.assertEqual(len(fake_ex.cancel_calls), 1)
 
+    def test_limit_cancel_auto_closes_ghost_fill_and_cancels_child_triggers(self):
+        from models import TrackedTicket
+
+        class FakeGhostFillExchange:
+            def __init__(self):
+                self.cancel_calls: list[list] = []
+                self.order_calls: list[dict] = []
+
+            def bulk_cancel(self, req):
+                self.cancel_calls.append(req)
+                # First cancel (entry_oid 636840080542) fails because HL already filled it;
+                # second cancel (child TP/SL triggers) succeeds.
+                if req and req[0]["oid"] == 636840080542:
+                    return {
+                        "status": "ok",
+                        "response": {
+                            "type": "cancel",
+                            "data": {"statuses": [{"error": "Order was never placed, already canceled, or filled"}]},
+                        },
+                    }
+                return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"] * len(req)}}}
+
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+                self.order_calls.append(
+                    {"coin": coin, "is_buy": is_buy, "sz": sz, "reduce_only": reduce_only}
+                )
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"filled": {"oid": 7777, "totalSz": str(sz)}}]},
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeGhostFillExchange()
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "88" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3670.0}
+            hl._mids_ts = 1e12
+            hl.get_signed_position_size = lambda coin: -0.012  # type: ignore[method-assign]
+            hl.get_open_trigger_oids = lambda coin: [("xyz:GOLD", 636840080543), ("xyz:GOLD", 636840080544)]  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine._close_settle_delay_s = 0.0
+            engine.configure(cfg)
+            engine._tracked[66311240] = TrackedTicket(
+                66311240,
+                "xyz:GOLD",
+                False,
+                0.012,
+                3669.4,
+                sl_px=3680.6,
+                tp_px=3657.0,
+                is_limit=True,
+                entry_oid=636840080542,
+                filled=False,
+            )
+
+            res = engine.process_raw_message(
+                "EVENT=LIMIT_CANCEL\nSYMBOL=XAUUSD\nACTION=SELL_LIMIT\nENTRY=3669.4\nTICKET=66311240",
+                message_key="tg:1:66311240",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["ghost_closed"], 1)
+            # Must close the ghost -0.012 short with a reduce-only BUY and cancel both child triggers
+            self.assertEqual(len(fake_ex.order_calls), 1)
+            self.assertTrue(fake_ex.order_calls[0]["is_buy"])
+            self.assertTrue(fake_ex.order_calls[0]["reduce_only"])
+            self.assertEqual(fake_ex.order_calls[0]["sz"], 0.012)
+            self.assertEqual(len(fake_ex.cancel_calls), 2)
+            self.assertEqual(
+                {c["oid"] for c in fake_ex.cancel_calls[1]},
+                {636840080543, 636840080544},
+            )
+
+    def test_close_filled_limit_cancels_only_its_own_child_triggers_when_other_tickets_open(self):
+        from models import TrackedTicket
+
+        class FakeChildTriggerExchange:
+            def __init__(self):
+                self.cancelled: list[dict] = []
+
+            def bulk_cancel(self, req):
+                self.cancelled.extend(req)
+                return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"] * len(req)}}}
+
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"filled": {"oid": 8888, "totalSz": str(sz)}}]},
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeChildTriggerExchange()
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "99" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3643.9}
+            hl._mids_ts = 1e12
+            hl.get_signed_position_size = lambda coin: 0.006  # type: ignore[method-assign]
+            hl.get_open_triggers = lambda coin: [  # type: ignore[method-assign]
+                {"coin": "xyz:GOLD", "oid": 2001, "trigger_px": 3618.0, "sz": 0.003, "is_buy": False},
+                {"coin": "xyz:GOLD", "oid": 2002, "trigger_px": 3653.2, "sz": 0.003, "is_buy": False},
+                {"coin": "xyz:GOLD", "oid": 3001, "trigger_px": 3618.0, "sz": 0.003, "is_buy": False},
+                {"coin": "xyz:GOLD", "oid": 3002, "trigger_px": 3643.9, "sz": 0.003, "is_buy": False},
+            ]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine._close_settle_delay_s = 0.0
+            engine.configure(cfg)
+            engine._tracked[66298774] = TrackedTicket(
+                66298774, "xyz:GOLD", True, 0.003, 3645.0, sl_px=3618.0, tp_px=3653.2, sl_oid=2001, tp_oid=2002, filled=True
+            )
+            engine._tracked[66298778] = TrackedTicket(
+                66298778, "xyz:GOLD", True, 0.003, 3640.2, sl_px=3618.0, tp_px=3643.9, is_limit=True, entry_oid=1001, filled=True
+            )
+
+            res = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=BUY\nOPEN=3640.2\nCLOSE=3643.9\nREASON=TP\nTICKET=66298778",
+                message_key="tg:1:66298778",
+            )
+            self.assertTrue(res["ok"])
+            # Cancels limit #66298778's entry_oid + matched child triggers (3001, 3002), NOT 2001/2002!
+            cancelled_oids = {c["oid"] for c in fake_ex.cancelled}
+            self.assertIn(3001, cancelled_oids)
+            self.assertIn(3002, cancelled_oids)
+            self.assertNotIn(2001, cancelled_oids)
+            self.assertNotIn(2002, cancelled_oids)
+
     def test_modify_filled_limit_does_not_cancel_other_tickets_triggers(self):
         from models import TrackedTicket
 
