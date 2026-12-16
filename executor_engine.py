@@ -582,37 +582,44 @@ class ExecutionEngine:
                     cancels.append(item)
 
         # Safety: close the position FIRST, and ONLY cancel SL/TP triggers if the close succeeded
-        # (or position is already flat) — never leave an open position naked with no stop-loss!
+        # (or position is confirmed flat) — never leave an open position naked with no stop-loss!
         if not cfg.dry_run:
             live_szi = self._hl.get_signed_position_size(rule.hl_coin)
-            live_same_dir_sz = live_szi if sig.is_buy else -live_szi
-            if live_same_dir_sz <= 0.0:
-                if cancels:
-                    self._hl.cancel_orders(cancels)
-                self._persist()
-                msg = (
-                    f"Skipped {'BUY' if sig.is_buy else 'SELL'} close on {rule.hl_coin}: "
-                    f"live HL position is already flat or opposite (szi={live_szi})."
+            if live_szi is None:
+                self._log(
+                    f"{self._tag(cfg)} Warning: could not verify live HL position for {rule.hl_coin} "
+                    "— sending reduce-only close directly (SL/TP kept until close confirms)."
                 )
-                self._log(f"{self._tag(cfg)} {msg}")
-                return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
-
-            if expected_remaining_sz <= 0.0:
-                close_sz: Optional[float] = None  # Close entire remaining HL position cleanly
+                close_sz = round_hl_size(total_tracked_sz, sz_dec) if total_tracked_sz > 0 else None
             else:
-                needed_sz = round_hl_size(max(0.0, live_same_dir_sz - expected_remaining_sz), sz_dec)
-                if needed_sz <= 0.0:
+                live_same_dir_sz = live_szi if sig.is_buy else -live_szi
+                if live_same_dir_sz <= 0.0:
                     if cancels:
                         self._hl.cancel_orders(cancels)
                     self._persist()
                     msg = (
-                        f"Skipped CLOSE {rule.hl_coin} [MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]: "
-                        f"HL position already at {live_same_dir_sz} (<= expected remaining {expected_remaining_sz}, "
-                        "likely already closed by HL TP/SL)."
+                        f"Skipped {'BUY' if sig.is_buy else 'SELL'} close on {rule.hl_coin}: "
+                        f"live HL position is already flat or opposite (szi={live_szi})."
                     )
                     self._log(f"{self._tag(cfg)} {msg}")
                     return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
-                close_sz = min(needed_sz, round_hl_size(total_tracked_sz, sz_dec)) if total_tracked_sz > 0 else needed_sz
+
+                if expected_remaining_sz <= 0.0:
+                    close_sz = None  # Close entire remaining HL position cleanly
+                else:
+                    needed_sz = round_hl_size(max(0.0, live_same_dir_sz - expected_remaining_sz), sz_dec)
+                    if needed_sz <= 0.0:
+                        if cancels:
+                            self._hl.cancel_orders(cancels)
+                        self._persist()
+                        msg = (
+                            f"Skipped CLOSE {rule.hl_coin} [MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]: "
+                            f"HL position already at {live_same_dir_sz} (<= expected remaining {expected_remaining_sz}, "
+                            "likely already closed by HL TP/SL)."
+                        )
+                        self._log(f"{self._tag(cfg)} {msg}")
+                        return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
+                    close_sz = min(needed_sz, round_hl_size(total_tracked_sz, sz_dec)) if total_tracked_sz > 0 else needed_sz
         else:
             close_sz = (
                 round_hl_size(total_tracked_sz, sz_dec)

@@ -90,6 +90,8 @@ class HyperliquidClient:
         self._wallet_address: str = ""
         self._resolved_account_address: str = ""
         self._resolved_role_checked_for: tuple[str, str] = ("", "")
+        self._address_is_unresolved_agent: bool = False
+        self._user_abstraction_cache: dict[tuple[str, str], str] = {}
         self._connected_key: tuple[str, str, str, bool, tuple[str, ...]] = ("", "", "", True, ("",))
 
         self._meta_cache: dict[str, int] = {}  # coin -> szDecimals
@@ -110,6 +112,8 @@ class HyperliquidClient:
                 self._wallet_address = ""
                 self._resolved_account_address = ""
                 self._resolved_role_checked_for = ("", "")
+                self._address_is_unresolved_agent = False
+                self._user_abstraction_cache.clear()
                 self._meta_cache.clear()
                 self._mids_cache.clear()
                 self._leverage_applied.clear()
@@ -194,20 +198,42 @@ class HyperliquidClient:
                 master = str((role_resp.get("data") or {}).get("user") or "").strip()
                 if master.startswith("0x") and len(master) == 42:
                     self._resolved_account_address = master
+                    self._address_is_unresolved_agent = False
                     self._log(
                         f"Detected API/Agent wallet in Account Address — auto-resolved to main "
                         f"Hyperliquid account {master[:6]}...{master[-4:]}."
                     )
                     return master
+                self._address_is_unresolved_agent = True
                 self._log(
                     "WARNING: Account Address is an API/Agent wallet (not your main Hyperliquid "
                     "wallet)! Paste your MAIN wallet address from top-right of app.hyperliquid.xyz "
                     "into 'Main Wallet / Sub-Account Address' so balances and closes work."
                 )
+            else:
+                self._address_is_unresolved_agent = False
             self._resolved_account_address = raw_addr
-        except Exception:
+        except Exception as exc:
+            self._log(f"Warning: could not check Hyperliquid userRole ({exc})")
+            if self._wallet_address and raw_addr.lower() == self._wallet_address.lower():
+                self._address_is_unresolved_agent = True
             return raw_addr
         return self._resolved_account_address
+
+    def _get_user_abstraction(self, cfg: ExecutorConfig, info: Any, addr: str) -> str:
+        """Detect Hyperliquid Unified Account / Portfolio Margin mode (cached per session)."""
+        cache_key = (cfg.network, addr.lower())
+        if cache_key in self._user_abstraction_cache:
+            return self._user_abstraction_cache[cache_key]
+        if not hasattr(info, "post"):
+            return "default"
+        try:
+            resp = info.post("/info", {"type": "userAbstraction", "user": addr})
+            mode = str(resp).strip() if isinstance(resp, str) else "default"
+            self._user_abstraction_cache[cache_key] = mode
+            return mode
+        except Exception:
+            return "default"
 
     def get_effective_address(self, cfg: ExecutorConfig) -> str:
         raw_addr = cfg.account_address
@@ -277,26 +303,35 @@ class HyperliquidClient:
     def get_account_summary(self) -> dict[str, Any]:
         cfg = self._cfg
         addr = self.get_effective_address(cfg)
-        if not addr:
-            return {"equity": None, "positions": {}, "open_orders": 0}
+        if not addr or self._address_is_unresolved_agent:
+            return {"equity": None, "positions": {}, "open_orders": 0, "dex_ok": {}}
         info = self._ensure_info(cfg)
         if info is None:
-            return {"equity": None, "positions": {}, "open_orders": 0}
+            return {"equity": None, "positions": {}, "open_orders": 0, "dex_ok": {}}
         try:
-            equity: Optional[float] = None
+            perp_equity: Optional[float] = None
+            total_upnl = 0.0
             positions: dict[str, float] = {}
             open_orders = 0
+            dex_ok: dict[str, bool] = {}
             for dex in collect_perp_dexs(cfg):
                 try:
                     state = info.user_state(addr, dex=dex) if dex else info.user_state(addr)
-                    margin = state.get("marginSummary", {}) if isinstance(state, dict) else {}
+                    if not isinstance(state, dict):
+                        raise RuntimeError(f"Unexpected user_state response: {type(state).__name__}")
+                    margin = state.get("marginSummary", {})
                     if "accountValue" in margin:
                         val = float(margin["accountValue"])
-                        equity = val if equity is None else (equity + val)
+                        perp_equity = val if perp_equity is None else (perp_equity + val)
                     for item in state.get("assetPositions", []):
                         pos = item.get("position", {})
                         c = pos.get("coin")
                         szi = float(pos.get("szi", 0.0))
+                        if pos.get("unrealizedPnl") is not None:
+                            try:
+                                total_upnl += float(pos["unrealizedPnl"])
+                            except (TypeError, ValueError):
+                                pass
                         if c and szi != 0.0:
                             c_str = str(c)
                             positions[c_str] = szi
@@ -304,14 +339,41 @@ class HyperliquidClient:
                                 positions[f"{dex}:{c_str}"] = szi
                     oo = info.open_orders(addr, dex=dex) if dex else info.open_orders(addr)
                     open_orders += len(oo or [])
+                    dex_ok[dex] = True
                 except Exception as dex_exc:
+                    dex_ok[dex] = False
                     if not dex:
                         raise
                     self._log(f"Warning: could not read HL state for dex='{dex}': {dex_exc}")
-            return {"equity": equity, "positions": positions, "open_orders": open_orders}
+
+            # Unified Account / Portfolio Margin stores USDC collateral in spotClearinghouseState
+            equity = perp_equity
+            mode = self._get_user_abstraction(cfg, info, addr)
+            if mode in ("unifiedAccount", "portfolioMargin") or (perp_equity is not None and perp_equity == 0.0):
+                if hasattr(info, "post"):
+                    try:
+                        spot_state = info.post("/info", {"type": "spotClearinghouseState", "user": addr})
+                        if isinstance(spot_state, dict):
+                            spot_usdc = 0.0
+                            for bal in spot_state.get("balances", []):
+                                if isinstance(bal, dict) and str(bal.get("coin", "")).upper() == "USDC":
+                                    spot_usdc += float(bal.get("total", 0.0))
+                            if mode in ("unifiedAccount", "portfolioMargin"):
+                                equity = round(spot_usdc + total_upnl, 6)
+                            elif spot_usdc > 0.0 and (equity is None or equity == 0.0):
+                                equity = round(spot_usdc + total_upnl, 6)
+                    except Exception:
+                        pass
+
+            return {
+                "equity": equity,
+                "positions": positions,
+                "open_orders": open_orders,
+                "dex_ok": dex_ok,
+            }
         except Exception as exc:
             self._log(f"Warning: could not read HL account state ({exc})")
-            return {"equity": None, "positions": {}, "open_orders": 0}
+            return {"equity": None, "positions": {}, "open_orders": 0, "dex_ok": {}}
 
     def get_account_equity(self) -> Optional[float]:
         return self.get_account_summary().get("equity")
@@ -320,9 +382,14 @@ class HyperliquidClient:
         positions = self.get_account_summary().get("positions", {})
         return abs(float(positions.get(coin, 0.0)))
 
-    def get_signed_position_size(self, coin: str) -> float:
-        """Return signed HL position size (>0 LONG, <0 SHORT, 0.0 flat)."""
-        positions = self.get_account_summary().get("positions", {})
+    def get_signed_position_size(self, coin: str) -> Optional[float]:
+        """Return signed HL position size (>0 LONG, <0 SHORT, 0.0 confirmed flat), or None if unknown."""
+        summary = self.get_account_summary()
+        dex = extract_perp_dex(coin)
+        dex_ok = summary.get("dex_ok") or {}
+        if not dex_ok.get(dex, False):
+            return None
+        positions = summary.get("positions", {})
         return float(positions.get(coin, 0.0))
 
     def get_open_trigger_oids(self, coin: str) -> list[tuple[str, int]]:
@@ -629,35 +696,49 @@ class HyperliquidClient:
 
         # Check live position direction & size first (prevents flip races and determines full size)
         szi = self.get_signed_position_size(coin)
-        if expected_is_buy is not None:
-            if expected_is_buy and szi <= 0.0:
-                return {
-                    "ok": True,
-                    "dry_run": False,
-                    "skipped": True,
-                    "note": f"Skipped BUY close on {coin}: live HL position is already flat or short (szi={szi}).",
-                }
-            if (not expected_is_buy) and szi >= 0.0:
-                return {
-                    "ok": True,
-                    "dry_run": False,
-                    "skipped": True,
-                    "note": f"Skipped SELL close on {coin}: live HL position is already flat or long (szi={szi}).",
-                }
+        if szi is not None:
+            if expected_is_buy is not None:
+                if expected_is_buy and szi <= 0.0:
+                    return {
+                        "ok": True,
+                        "dry_run": False,
+                        "skipped": True,
+                        "note": f"Skipped BUY close on {coin}: live HL position is already flat or short (szi={szi}).",
+                    }
+                if (not expected_is_buy) and szi >= 0.0:
+                    return {
+                        "ok": True,
+                        "dry_run": False,
+                        "skipped": True,
+                        "note": f"Skipped SELL close on {coin}: live HL position is already flat or long (szi={szi}).",
+                    }
 
-        live_abs = round_hl_size(abs(szi), sz_decimals)
-        target_sz = min(close_sz, live_abs) if (close_sz is not None and live_abs > 0) else (close_sz or live_abs)
-        if target_sz <= 0.0:
-            return {
-                "ok": True,
-                "dry_run": False,
-                "skipped": True,
-                "note": f"No open HL position on {coin} to close (szi={szi}).",
-            }
+            live_abs = round_hl_size(abs(szi), sz_decimals)
+            target_sz = min(close_sz, live_abs) if (close_sz is not None and live_abs > 0) else (close_sz or live_abs)
+            if target_sz <= 0.0:
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "skipped": True,
+                    "note": f"No open HL position on {coin} to close (szi={szi}).",
+                }
+            closing_is_buy = (not expected_is_buy) if expected_is_buy is not None else (szi < 0.0)
+        else:
+            # Live state query failed/uncertain: NEVER falsely assume flat — fall back to a
+            # server-enforced reduce_only IoC close so we never cancel SLs on an open position.
+            if expected_is_buy is None or close_sz is None or close_sz <= 0.0:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "errors": [
+                        f"Cannot close {coin}: live HL position state unavailable and close size/direction unknown."
+                    ],
+                }
+            target_sz = close_sz
+            closing_is_buy = not expected_is_buy
 
         exchange = self._ensure_exchange(self._cfg)
         # Prefer direct reduce_only IoC order so HIP-3 coin matching in SDK market_close never returns None
-        closing_is_buy = (not expected_is_buy) if expected_is_buy is not None else (szi < 0.0)
         mid = self.get_mid_price(coin)
         if mid is not None and mid > 0.0 and hasattr(exchange, "order"):
             raw_px = mid * (1.0 + slip) if closing_is_buy else mid * (1.0 - slip)
@@ -681,4 +762,11 @@ class HyperliquidClient:
             }
         statuses = extract_order_statuses(resp)
         errors = extract_order_errors(resp, statuses)
+        if errors and all("reduce only" in e.lower() for e in errors):
+            return {
+                "ok": True,
+                "dry_run": False,
+                "skipped": True,
+                "note": f"Skipped close on {coin}: Hyperliquid confirmed position is already flat (reduce-only).",
+            }
         return {"ok": not errors, "dry_run": False, "closed_sz": target_sz, "errors": errors, "raw": resp}

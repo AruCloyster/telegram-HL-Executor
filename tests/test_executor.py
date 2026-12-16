@@ -616,6 +616,96 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
         self.assertEqual(resolved, "0x" + "ab" * 20)
         self.assertTrue(any("auto-resolved to main" in m for m in logs))
 
+    def test_unified_account_equity_uses_spot_usdc_and_upnl(self):
+        class FakeUnifiedInfo:
+            def post(self, path, payload):
+                t = payload.get("type")
+                if t == "userRole":
+                    return {"role": "user"}
+                if t == "userAbstraction":
+                    return "unifiedAccount"
+                if t == "spotClearinghouseState":
+                    return {"balances": [{"coin": "USDC", "total": "50.25", "hold": "5.0"}]}
+                return {}
+
+            def user_state(self, addr, dex=""):
+                if dex == "xyz":
+                    return {
+                        "marginSummary": {"accountValue": "0.0"},
+                        "assetPositions": [
+                            {"position": {"coin": "xyz:GOLD", "szi": "0.01", "unrealizedPnl": "-0.25"}}
+                        ],
+                    }
+                return {"marginSummary": {"accountValue": "0.0"}, "assetPositions": []}
+
+            def open_orders(self, addr, dex=""):
+                return []
+
+        hl = HyperliquidClient(log_fn=lambda _: None)
+        cfg = ExecutorConfig(network="mainnet", dry_run=True, account_address="0x" + "ab" * 20)
+        hl.configure(cfg)
+        hl._info = FakeUnifiedInfo()
+        summary = hl.get_account_summary()
+        self.assertAlmostEqual(summary["equity"], 50.0)
+        self.assertEqual(hl.get_signed_position_size("xyz:GOLD"), 0.01)
+
+    def test_unknown_live_state_never_cancels_sl_and_sends_reduce_only_close(self):
+        from models import TrackedTicket
+
+        class FakeFallbackCloseExchange:
+            def __init__(self):
+                self.order_calls: list[dict] = []
+                self.cancel_calls: list[list] = []
+
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+                self.order_calls.append(
+                    {"coin": coin, "is_buy": is_buy, "sz": sz, "reduce_only": reduce_only}
+                )
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"filled": {"oid": 1234, "totalSz": str(sz)}}]},
+                    },
+                }
+
+            def bulk_cancel(self, req):
+                self.cancel_calls.append(req)
+                return {"status": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeFallbackCloseExchange()
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "77" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3690.0}
+            hl._mids_ts = 1e12
+            # Simulate failed/unknown live state lookup (returns None, NOT 0.0)
+            hl.get_signed_position_size = lambda coin: None  # type: ignore[method-assign]
+            hl.get_open_trigger_oids = lambda coin: []  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+            engine._tracked[71] = TrackedTicket(
+                71, "xyz:GOLD", True, 0.012, 3710.0, sl_oid=9001, tp_oid=9002, filled=True
+            )
+
+            res = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=BUY\nOPEN=3710.0\nCLOSE=3692.1\nREASON=SL\nTICKET=71",
+                message_key="tg:1:711",
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res.get("skipped", False))
+            # Must send reduce-only SELL close for 0.012 and only cancel triggers after close succeeds
+            self.assertEqual(len(fake_ex.order_calls), 1)
+            self.assertFalse(fake_ex.order_calls[0]["is_buy"])
+            self.assertTrue(fake_ex.order_calls[0]["reduce_only"])
+            self.assertEqual(fake_ex.order_calls[0]["sz"], 0.012)
+            self.assertEqual(len(fake_ex.cancel_calls), 1)
+
     def test_modify_filled_limit_does_not_cancel_other_tickets_triggers(self):
         from models import TrackedTicket
 
