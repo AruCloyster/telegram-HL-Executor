@@ -846,6 +846,88 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertNotIn(2001, cancelled_oids)
             self.assertNotIn(2002, cancelled_oids)
 
+    def test_sub_10_dollar_partial_close_does_not_leave_zombie_ticket_on_final_close(self):
+        from models import TrackedTicket
+
+        class FakeDustSweepExchange:
+            def __init__(self):
+                self.order_calls: list[dict] = []
+                self.cancel_calls: list[list] = []
+
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+                self.order_calls.append({"coin": coin, "is_buy": is_buy, "sz": sz, "reduce_only": reduce_only})
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"filled": {"oid": 9090, "totalSz": str(sz)}}]},
+                    },
+                }
+
+            def bulk_cancel(self, req):
+                self.cancel_calls.append(req)
+                return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"] * len(req)}}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeDustSweepExchange()
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "aa" * 32)
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3650.0}
+            hl._mids_ts = 1e12
+            hl.get_open_trigger_oids = lambda coin: []  # type: ignore[method-assign]
+
+            live_pos = [-0.0102]
+            hl.get_signed_position_size = lambda coin: live_pos[0]  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine._close_settle_delay_s = 0.0
+            engine.configure(cfg)
+            engine._tracked[66591806] = TrackedTicket(
+                66591806, "xyz:GOLD", False, 0.003, 3650.8, sl_oid=101, tp_oid=102, filled=True
+            )
+            engine._tracked[66591825] = TrackedTicket(
+                66591825, "xyz:GOLD", False, 0.003, 3650.8, sl_oid=201, tp_oid=202, filled=True
+            )
+            engine._tracked[66591832] = TrackedTicket(
+                66591832, "xyz:GOLD", False, 0.006, 3650.8, sl_oid=301, tp_oid=302, filled=True
+            )
+
+            # 1. Ticket #66591806 closes -> needed_sz = 0.0102 - 0.009 = 0.0012 (~$4.38 < $10 HL min).
+            # Must NOT send a doomed <$10 order and MUST remove #66591806 from _tracked (no zombie!).
+            r1 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3650.8\nCLOSE=3640.5\nREASON=TP\nTICKET=66591806",
+                message_key="tg:1:806",
+            )
+            self.assertTrue(r1["ok"])
+            self.assertTrue(r1.get("skipped"))
+            self.assertEqual(len(fake_ex.order_calls), 0)
+            self.assertNotIn(66591806, engine._tracked)
+
+            # 2. HL TP fills #66591825 (0.003), leaving live -0.0072 -> needed_sz = 0.0012 (<$10), deferred too.
+            live_pos[0] = -0.0072
+            r2 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3650.8\nCLOSE=3635.0\nREASON=TP\nTICKET=66591825",
+                message_key="tg:1:825",
+            )
+            self.assertTrue(r2["ok"])
+            self.assertNotIn(66591825, engine._tracked)
+
+            # 3. Last ticket #66591832 closes -> expected_remaining = 0 -> closes FULL 0.0072 (ZERO leftover!).
+            r3 = engine.process_raw_message(
+                "EVENT=CLOSE\nSYMBOL=XAUUSD\nACTION=SELL\nOPEN=3650.8\nCLOSE=3627.1\nREASON=TP\nTICKET=66591832",
+                message_key="tg:1:832",
+            )
+            self.assertTrue(r3["ok"])
+            self.assertEqual(len(fake_ex.order_calls), 1)
+            self.assertEqual(fake_ex.order_calls[0]["sz"], 0.0072)
+            self.assertTrue(fake_ex.order_calls[0]["is_buy"])
+            self.assertTrue(fake_ex.order_calls[0]["reduce_only"])
+            self.assertEqual(engine.get_stats()["tracked_tickets"], 0)
+
     def test_modify_filled_limit_does_not_cancel_other_tickets_triggers(self):
         from models import TrackedTicket
 

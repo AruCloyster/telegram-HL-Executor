@@ -758,6 +758,24 @@ class ExecutionEngine:
                         self._log(f"{self._tag(cfg)} {msg}")
                         return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
                     close_sz = min(needed_sz, round_hl_size(total_tracked_sz, sz_dec)) if total_tracked_sz > 0 else needed_sz
+                    # Hyperliquid rejects PARTIAL closes under $10 notional (full closes are always allowed).
+                    # Never leave a closed MT5 ticket in _tracked as a zombie when only sub-$10 dust remains;
+                    # drop it from _tracked so the next/final close sweeps the dust cleanly.
+                    ref_px = self._hl.get_mid_price(rule.hl_coin) or (
+                        popped_tracked[0].entry_px if popped_tracked else 0.0
+                    )
+                    if ref_px and (close_sz * ref_px) < 10.0:
+                        if cancels:
+                            self._hl.cancel_orders(cancels)
+                        self._persist()
+                        msg = (
+                            f"Deferred sub-$10 partial close on {rule.hl_coin} "
+                            f"(sz={close_sz}, ~${close_sz * ref_px:.2f} < $10 HL minimum) for "
+                            f"MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]} — "
+                            "removed from tracker so remaining ticket(s) sweep dust on close."
+                        )
+                        self._log(f"{self._tag(cfg)} {msg}")
+                        return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
         else:
             close_sz = (
                 round_hl_size(total_tracked_sz, sz_dec)
@@ -786,6 +804,24 @@ class ExecutionEngine:
                 f"[MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}]"
             )
         else:
+            errors_list = [str(e) for e in (res.get("errors") or [])]
+            is_min_notional_partial = (
+                expected_remaining_sz > 0.0
+                and any("minimum value" in e.lower() for e in errors_list)
+            )
+            if is_min_notional_partial:
+                # Partial close rejected only because remaining dust < $10 HL floor:
+                # do NOT restore closed MT5 ticket as a zombie (it will never close again on MT5).
+                if cancels:
+                    self._hl.cancel_orders(cancels)
+                self._persist()
+                msg = (
+                    f"Deferred sub-$10 partial close on {rule.hl_coin} "
+                    f"[MT5 tickets={matched_tickets or [l.ticket for l in sig.levels]}] "
+                    f"({errors_list[0]}) — removed from tracker so remaining ticket(s) sweep dust."
+                )
+                self._log(f"{self._tag(cfg)} {msg}")
+                return {"ok": True, "event": sig.event, "coin": rule.hl_coin, "skipped": True, "note": msg}
             # Keep SL/TP triggers alive & restore tracked tickets if close failed!
             for t in popped_tracked:
                 self._tracked[t.mt5_ticket] = t
