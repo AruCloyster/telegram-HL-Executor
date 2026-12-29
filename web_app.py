@@ -187,6 +187,8 @@ class ExecutorController:
                 self._state = "running"
                 self._status_text = "Starting..."
                 self._status_color = "#f59e0b"
+            if not cfg.dry_run:
+                threading.Thread(target=self._engine.reconcile_with_live_hl, daemon=True).start()
             return {"ok": True}
         return {"ok": False, "error": "Listener thread is still active."}
 

@@ -928,6 +928,135 @@ class TestExecutionEngineLifecycle(unittest.TestCase):
             self.assertTrue(fake_ex.order_calls[0]["reduce_only"])
             self.assertEqual(engine.get_stats()["tracked_tickets"], 0)
 
+    def test_direction_flip_flattens_opposite_position_before_opening_new_side(self):
+        from models import TrackedTicket
+
+        class FakeFlipFlattenExchange:
+            def __init__(self, live_pos: list[float]):
+                self.live_pos = live_pos
+                self.actions: list[tuple] = []
+                self.cancelled_oids: list[int] = []
+
+            def update_leverage(self, lev, coin, is_cross=True):
+                return {"status": "ok"}
+
+            def order(self, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+                self.actions.append(("close" if reduce_only else "order", is_buy, sz))
+                self.live_pos[0] = round(self.live_pos[0] + (sz if is_buy else -sz), 6)
+                return {
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [{"filled": {"oid": 500, "totalSz": str(sz)}}]}},
+                }
+
+            def market_open(self, coin, is_buy, sz, px=None, slippage=0.005):
+                self.actions.append(("market_open", is_buy, sz))
+                self.live_pos[0] = round(self.live_pos[0] + (sz if is_buy else -sz), 6)
+                return {
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [{"filled": {"oid": 600, "totalSz": str(sz)}}]}},
+                }
+
+            def bulk_orders(self, orders, grouping="na"):
+                return {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"resting": {"oid": 700 + i}} for i in range(len(orders))]},
+                    },
+                }
+
+            def bulk_cancel(self, req):
+                self.cancelled_oids.extend(int(c["oid"]) for c in req)
+                return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": ["success"] * len(req)}}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            live_pos = [0.018]  # Still +0.018 LONG when MT5 flips SHORT!
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            fake_ex = FakeFlipFlattenExchange(live_pos)
+            cfg = ExecutorConfig(
+                network="mainnet",
+                dry_run=False,
+                size_multiplier=0.003,
+                api_private_key="0x" + "bb" * 32,
+            )
+            hl.configure(cfg)
+            hl._exchange = fake_ex
+            hl._meta_cache = {"xyz:GOLD": 4}
+            hl._meta_ts = 1e12
+            hl._mids_cache = {"xyz:GOLD": 3603.0}
+            hl._mids_ts = 1e12
+            hl.get_signed_position_size = lambda coin: live_pos[0]  # type: ignore[method-assign]
+            hl.get_open_triggers = lambda coin: [  # type: ignore[method-assign]
+                # Old LONG closing trigger (SELL -> is_buy=False) MUST be cancelled
+                {"coin": "xyz:GOLD", "oid": 1111, "trigger_px": 3602.8, "sz": 0.018, "is_buy": False},
+                # New SHORT closing trigger (BUY -> is_buy=True) MUST NOT be cancelled
+                {"coin": "xyz:GOLD", "oid": 2222, "trigger_px": 3625.9, "sz": 0.003, "is_buy": True},
+            ]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine._close_settle_delay_s = 0.0
+            engine.configure(cfg)
+            engine._tracked[67036843] = TrackedTicket(
+                67036843, "xyz:GOLD", True, 0.018, 3630.0, sl_oid=1111, filled=True
+            )
+
+            # MT5 flips SHORT: GRID_OPEN SELL arrives 4s BEFORE delayed GRID_CLOSE BUY!
+            flip_open = (
+                "EVENT=GRID_OPEN\nSYMBOL=XAUUSD\nACTION=SELL\nCOUNT=2\n"
+                "ENTRIES=3603.2,3603.2\nSL=3625.2\nTPS=3592.7,3579.4\n"
+                "LOTS_EACH=0.01,0.02\nTICKETS=67046220,67046222"
+            )
+            r_open = engine.process_raw_message(flip_open, message_key="tg:1:flip_open")
+            self.assertTrue(r_open["ok"])
+            # First action MUST be flatten close of +0.018 LONG, then market opens for -0.003 and -0.006!
+            self.assertEqual(fake_ex.actions[0], ("close", False, 0.018))
+            self.assertEqual(fake_ex.actions[1], ("market_open", False, 0.003))
+            self.assertEqual(fake_ex.actions[2], ("market_open", False, 0.006))
+            self.assertAlmostEqual(live_pos[0], -0.009)
+            self.assertIn(1111, fake_ex.cancelled_oids)
+            self.assertNotIn(2222, fake_ex.cancelled_oids)
+            self.assertNotIn(67036843, engine._tracked)
+
+            # 4 seconds later, delayed GRID_CLOSE BUY arrives -> must skip cleanly and keep -0.009 SHORT!
+            delayed_close = (
+                "EVENT=GRID_CLOSE\nSYMBOL=XAUUSD\nACTION=BUY\nCOUNT=1\n"
+                "ENTRY_START=3630.0\nENTRY_END=3630.0\nCLOSE=3602.8\nREASON=SL\nTICKETS=67036843"
+            )
+            r_close = engine.process_raw_message(delayed_close, message_key="tg:1:flip_close")
+            self.assertTrue(r_close["ok"])
+            self.assertTrue(r_close.get("skipped"))
+            self.assertAlmostEqual(live_pos[0], -0.009)
+
+    def test_stale_zombie_tickets_pruned_when_hl_is_flat_or_opposite(self):
+        from models import TrackedTicket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hl = HyperliquidClient(log_fn=lambda _: None)
+            cfg = ExecutorConfig(network="mainnet", dry_run=False, api_private_key="0x" + "cc" * 32)
+            hl.configure(cfg)
+            cancelled: list = []
+            hl.cancel_orders = lambda c: (cancelled.extend(c), {"ok": True})[1]  # type: ignore[method-assign]
+
+            engine = ExecutionEngine(hl, log_fn=lambda _: None, state_path=Path(tmpdir) / "state.json")
+            engine.configure(cfg)
+            engine._tracked[66591806] = TrackedTicket(66591806, "xyz:GOLD", False, 0.003, 3650.8, sl_oid=10, filled=True)
+            engine._tracked[66741688] = TrackedTicket(66741688, "xyz:GOLD", True, 0.003, 3590.3, sl_oid=20, filled=True)
+            engine._tracked[66741689] = TrackedTicket(66741689, "xyz:GOLD", True, 0.006, 3590.3, sl_oid=30, filled=True)
+
+            # When HL is SHORT (-0.003), only impossible LONG zombies are pruned
+            hl.get_signed_position_size = lambda coin: -0.003  # type: ignore[method-assign]
+            pruned1 = engine.reconcile_with_live_hl()
+            self.assertEqual(pruned1, 2)
+            self.assertIn(66591806, engine._tracked)
+            self.assertNotIn(66741688, engine._tracked)
+            self.assertNotIn(66741689, engine._tracked)
+
+            # When HL is flat (0.0), remaining SHORT zombie is pruned too
+            hl.get_signed_position_size = lambda coin: 0.0  # type: ignore[method-assign]
+            pruned2 = engine.reconcile_with_live_hl()
+            self.assertEqual(pruned2, 1)
+            self.assertEqual(engine.get_stats()["tracked_tickets"], 0)
+
     def test_modify_filled_limit_does_not_cancel_other_tickets_triggers(self):
         from models import TrackedTicket
 

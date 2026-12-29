@@ -60,6 +60,115 @@ class ExecutionEngine:
             save_tracked_state(self._tracked, self._state_path)
         self._log("Cleared local MT5 → HL ticket state.")
 
+    def _prune_stale_filled_tickets(
+        self, coin: str, live_szi: Optional[float], cfg: ExecutorConfig
+    ) -> list[tuple[str, int]]:
+        """Remove filled tracked tickets that are mathematically impossible given live HL szi.
+
+        Hyperliquid is strictly one-way per coin:
+        - live_szi == 0.0 -> NO filled tickets can still be open on this coin.
+        - live_szi > 0.0  -> NO filled SHORT tickets can still be open on this coin.
+        - live_szi < 0.0  -> NO filled LONG tickets can still be open on this coin.
+        """
+        if live_szi is None:
+            return []
+        stale_ids: list[int] = []
+        stale_cancels: list[tuple[str, int]] = []
+        for tk, t in list(self._tracked.items()):
+            if t.hl_coin != coin or not t.filled:
+                continue
+            is_stale = (
+                live_szi == 0.0
+                or (live_szi > 0.0 and not t.is_buy)
+                or (live_szi < 0.0 and t.is_buy)
+            )
+            if is_stale:
+                stale_ids.append(tk)
+                del self._tracked[tk]
+                for oid in (t.sl_oid, t.tp_oid):
+                    if oid is not None:
+                        stale_cancels.append((coin, oid))
+        if stale_ids:
+            self._persist()
+            self._log(
+                f"{self._tag(cfg)} Pruned {len(stale_ids)} stale tracked ticket(s) on {coin} "
+                f"{stale_ids} (live HL szi={live_szi})."
+            )
+        return stale_cancels
+
+    def reconcile_with_live_hl(self) -> int:
+        """Startup reconciliation: purge stale filled tickets in order_state.json that are dead on HL."""
+        with self._lock:
+            cfg = self._cfg
+            if cfg.dry_run or not self._tracked:
+                return 0
+            coins = sorted({t.hl_coin for t in self._tracked.values() if t.filled})
+            pruned_total = 0
+            for coin in coins:
+                live_szi = self._hl.get_signed_position_size(coin)
+                before = len(self._tracked)
+                stale_cancels = self._prune_stale_filled_tickets(coin, live_szi, cfg)
+                pruned_total += before - len(self._tracked)
+                if stale_cancels:
+                    self._hl.cancel_orders(stale_cancels)
+            return pruned_total
+
+    def _flatten_opposite_position_before_flip(
+        self, coin: str, new_is_buy: bool, sz_dec: int, cfg: ExecutorConfig
+    ) -> None:
+        """If MT5 opens a new direction BEFORE the delayed CLOSE for the old direction arrives,
+        flatten the old opposite HL position first so one-way netting never corrupts the flip."""
+        if cfg.dry_run:
+            return
+        live_szi = self._hl.get_signed_position_size(coin)
+        stale_cancels = self._prune_stale_filled_tickets(coin, live_szi, cfg)
+        if stale_cancels:
+            self._hl.cancel_orders(stale_cancels)
+        if live_szi is None:
+            return
+        has_opposite = (new_is_buy and live_szi < 0.0) or ((not new_is_buy) and live_szi > 0.0)
+        if not has_opposite:
+            return
+
+        new_side = "BUY" if new_is_buy else "SELL"
+        self._log(
+            f"{self._tag(cfg)} Direction flip detected on {coin}: live HL is {live_szi} before "
+            f"new {new_side} — flattening opposite position first."
+        )
+        close_res = self._hl.market_close(
+            coin, sz=None, sz_decimals=sz_dec, expected_is_buy=(not new_is_buy)
+        )
+        if close_res.get("ok"):
+            opp_cancels: list[tuple[str, int]] = []
+            seen_oids: set[int] = set()
+            for tk, t in list(self._tracked.items()):
+                if t.hl_coin == coin and t.is_buy != new_is_buy and t.filled:
+                    del self._tracked[tk]
+                    for oid in (t.sl_oid, t.tp_oid):
+                        if oid is not None and oid not in seen_oids:
+                            opp_cancels.append((coin, oid))
+                            seen_oids.add(oid)
+            # Also cancel live closing triggers belonging to the old opposite position
+            # (an old LONG had SELL triggers is_buy=False == new_is_buy; never touches new-side triggers!)
+            if hasattr(self._hl, "get_open_triggers"):
+                for trig in self._hl.get_open_triggers(coin):
+                    oid = trig.get("oid")
+                    if oid is not None and oid not in seen_oids and trig.get("is_buy") == new_is_buy:
+                        opp_cancels.append((coin, int(oid)))
+                        seen_oids.add(int(oid))
+            if opp_cancels:
+                self._hl.cancel_orders(opp_cancels)
+            self._persist()
+            self._log(
+                f"{self._tag(cfg)} Flattened old opposite position on {coin} "
+                f"(closed sz={close_res.get('closed_sz')}) and cancelled {len(opp_cancels)} old trigger(s)."
+            )
+        else:
+            self._log(
+                f"{self._tag(cfg)} WARNING: failed to flatten opposite position on {coin} before "
+                f"{new_side} flip: {close_res.get('errors') or close_res}"
+            )
+
     def process_raw_message(
         self, text: str, message_key: Optional[str] = None
     ) -> dict[str, Any]:
@@ -213,6 +322,10 @@ class ExecutionEngine:
         sz_dec = self._hl.get_sz_decimals(rule.hl_coin)
         mid_px = self._hl.get_mid_price(rule.hl_coin)
         hl_eq = self._fetch_hl_equity_if_needed(sig, cfg)
+
+        # On one-way Hyperliquid, if MT5 flipped direction and OPEN arrived before the delayed
+        # CLOSE for the previous side, flatten the old opposite position first so sizes never net.
+        self._flatten_opposite_position_before_flip(rule.hl_coin, sig.is_buy, sz_dec, cfg)
 
         results: list[dict[str, Any]] = []
         for level in sig.levels:
@@ -723,6 +836,21 @@ class ExecutionEngine:
                 time.sleep(self._close_settle_delay_s)
 
             live_szi = self._hl.get_signed_position_size(rule.hl_coin)
+            if live_szi is not None:
+                stale_cancels = self._prune_stale_filled_tickets(rule.hl_coin, live_szi, cfg)
+                if stale_cancels:
+                    existing_set = set(cancels)
+                    for item in stale_cancels:
+                        if item not in existing_set:
+                            cancels.append(item)
+                    remaining_same_dir_tickets = [
+                        t
+                        for t in self._tracked.values()
+                        if t.hl_coin == rule.hl_coin and t.is_buy == sig.is_buy and t.filled
+                    ]
+                    expected_remaining_sz = round_hl_size(
+                        sum(t.sz for t in remaining_same_dir_tickets), sz_dec
+                    )
             if live_szi is None:
                 self._log(
                     f"{self._tag(cfg)} Warning: could not verify live HL position for {rule.hl_coin} "
